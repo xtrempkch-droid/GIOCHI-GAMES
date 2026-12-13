@@ -558,6 +558,8 @@ diagnóstico nem abrir issue duplicada.
 
 | Repositório | Tema | Estado |
 | --- | --- | --- |
+| `GIOCHI-ENGINE-3D` | o aviso de rotação da plataforma (`platform/sdl.rs:230`) virou mentira: o toolkit gira e a engine desenha certo | [`#26`](https://github.com/xtrempkch-droid/GIOCHI-ENGINE-3D/issues/26) — **aberta em 13/12/2026** com o patch, o antes/depois medido no X55 e o impacto nos quatro jogos. Enquanto não sobe, o aviso é **adição local** nos quatro `vendor/` |
+| `GIOCHI-SYSTEM` | `giochi-orientacao` ainda diz que os apps giram o conteúdo — nesta imagem é o `libSDL2` que gira | [`#23`](https://github.com/xtrempkch-droid/GIOCHI-SYSTEM/issues/23) — **aberta em 13/12/2026**, com a saída da ferramenta e o `strings` do SDL2 lado a lado |
 | `GIOCHI-APP` | `.giochi` não leva `config/` nem `assets/`; `giochi-tower` instalado pela loja não abre | corpo pronto, **a submeter** |
 | `GIOCHI-SYSTEM` | `/run/giochi` não existe no arranque: o `touch .../dev-free-console` do README do `neon-drift` falha sem `mkdir -p`, e o DRM não é libertado | **confirmado de novo** no X55 e no R35S em 03/12/2026 (nos dois foi preciso `mkdir -p /run/giochi` antes do `touch`); corpo pronto, **a submeter** |
 | `GIOCHI-SYSTEM` | ~~o flip do KMSDRM soma ao desenho~~ — **era o jogo**: `relogio.rs` dormia `intervalo` com o quadro atrasado, +13,3 ms por quadro | [`#20`](https://github.com/xtrempkch-droid/GIOCHI-SYSTEM/issues/20) — a sonda da equipa dona (`scripts/kmsdrm-flip-probe.{c,sh}`) provou o *pipelining* e expôs o defeito; **corrigido no `neon-drift`** (R35S 30,9 → 41,0 fps). Resposta na issue. Só a rotação por pixel no X55 fica em aberto |
@@ -569,16 +571,22 @@ for submetê-los tem de os reescrever a partir do que está nesta tabela e nos
 `README.md` dos jogos. Cada um segue os seis campos
 da [R2](#3-r2--qualquer-alteração-fora-daqui-vira-issue).
 
-### Abrir issue depende de um clique humano
+### Como abrir e fechar issue (medido em 13/12/2026)
 
-Medido em 15/11/2026: a criação pelo MCP do GitHub **autentica** (um `POST` para
-uma issue inexistente responde 404, não 401), mas o servidor exige confirmação
-num formulário do VS Code. O agente renderiza o formulário e o processo pára ali:
-`list_issues` continua a devolver **0**. Não há caminho programático — nem `gh`
-(não está instalado), nem `curl` com token.
+**O `gh` funciona.** Autenticado por keyring na conta `xtrempkch-droid`, com os
+escopos `gist`, `read:org` e `repo`; `gh issue create --body-file` e `gh issue
+close --reason completed` correram de ponta a ponta neste dia, e as issues
+`GIOCHI-ENGINE-3D#26`, `GIOCHI-SYSTEM#23` e o fecho de `#2`, `#6` e `#7` daqui
+saíram por ele.
 
-Consequência prática: o entregável de R2 é **o corpo da issue**, não a issue. Se
-o clique não vier na sessão, o texto tem de ficar onde a próxima sessão o ache.
+Isto **corrige** a nota de 15/11/2026, que dava a criação por impossível sem um
+clique no formulário do VS Code: era verdade para o MCP daquela sessão, não para
+o `gh` de hoje. O caminho que sobrava — deixar o corpo num arquivo para a sessão
+seguinte — continua valendo como reserva (é o que o `GIOCHI-APP` faz), mas o
+entregável de R2 volta a ser **a issue**, não o rascunho.
+
+Um cuidado que não muda: **escrever em repositório alheio é só a issue**. `gh`
+também sabe fazer `pr create`, `push` e `api` — nada disso vale contra R1.
 
 A equipa do `GIOCHI-APP` chegou à mesma conclusão no mesmo dia e resolveu-a à
 maneira dela: `GIOCHI-APP/docs/issues-para-outros-repos.md` guarda os corpos que

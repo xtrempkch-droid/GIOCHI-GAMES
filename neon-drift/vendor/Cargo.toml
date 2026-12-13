@@ -1,9 +1,10 @@
-# Recorte da GIOCHI-ENGINE-3D, versão 0.4.0 (commit `88741aa`, release "rede,
-# texturas e geometria própria em 3D").
+# Recorte da GIOCHI-ENGINE-3D, versão 0.5.4 (tag `v0.5.4`, commit `9eddac0`).
 #
-# `members` reduzido aos três crates que o jogo usa: `capi` e `lua` ficam de
-# fora porque o neon-drift não os linka — e um crate que não é usado não pode
-# quebrar o build.
+# `members` reduzido aos três crates que o jogo usa: `giochi-editor`, `giochi-demo`,
+# `giochi-racer`, `capi` e `lua` ficam de fora porque o neon-drift não os linka — e um
+# crate que não é usado não pode quebrar o build. As features que os trariam
+# (`physics-3d`/`physics-2d` → Rapier, `hud`/`devtools` → egui, `hot_reload` → notify)
+# continuam desligadas: a dependência só é compilada quando o jogo a pede.
 #
 # `giochi-net` entra desde a modernização de rede (LAN host-autoritativa). O
 # transporte próprio continua sem dependências; `laminar` e `mdns-sd` só são
@@ -18,8 +19,10 @@ resolver = "2"
 members = ["giochi-engine", "giochi-engine-3d", "giochi-net"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.4"
 edition = "2021"
+# O piso medido da engine para estes três crates (ADR-046). Só `giochi-engine-lua`/
+# `giochi-demo` exigem 1.88, e eles estão fora do recorte.
 rust-version = "1.86"
 license = "MIT"
 authors = ["GIOCHI-SYSTEM contributors"]
@@ -38,3 +41,25 @@ thiserror = "2.0"
 log = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 tobj = "4"
+# Production Pack (v0.5.3): `load_gltf` e os materiais. Entram declarados porque
+# os crates vendorizados os referenciam; `gltf` sem `import` de propósito (o
+# `image` que ele traria exige MSRV 1.88) e `base64` para os `data:` URI.
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Fase 19 (`hot_reload`): desligada por omissão; o `notify` só é resolvido quando a
+# feature é pedida.
+notify = "8"
+# Fases 20/21 (`devtools`, `hud`): o pin é de MSRV, não de novidade (ADR-046,
+# ADR-052, ADR-061). Desligadas por omissão neste recorte.
+egui = "0.33.3"
+# Fase 24 (`physics-2d`/`physics-3d`): Rapier 0.36 é o mais novo cujo MSRV é o piso
+# da engine. Desligado por omissão; o jogo não usa física de terceiros.
+rapier2d = { version = "0.36", default-features = false, features = ["dim2", "f32", "std", "block-solver"] }
+rapier3d = { version = "0.36", default-features = false, features = ["dim3", "f32", "std", "block-solver"] }
+# Dev-dependencies das crates vendorizadas. Não são compiladas quando elas entram
+# como dependência de caminho do jogo; ficam declaradas para o snapshot continuar
+# buildável sozinho (`cargo build --manifest-path vendor/Cargo.toml`).
+criterion = { version = "0.8", features = ["html_reports"] }
+env_logger = "0.11"

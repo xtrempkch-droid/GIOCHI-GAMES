@@ -26,10 +26,22 @@
 
 | Jogo | Versão | Engine vendorizada | Testes (`cargo test`) | Binário aarch64 |
 | --- | --- | --- | --- | --- |
-| `cobrinha` | 1.1.0 | 0.5.0 (`f12c09b`) | **72** | 2 913 008 B |
-| `neon-drift` | 1.0.1 | 0.4.0 (`88741aa`) | **385** | 1 315 560 B |
-| `giochi-tower` | 0.1.0 | 0.3.1 (`33a3b92`) | **266** | 2 068 024 B |
-| `giochi-defender` | 0.2.0 | 0.3.1 (`cd94ce6`) | **331** | 2 454 416 B |
+| `cobrinha` | 1.1.0 | **0.5.4** (`v0.5.4`) | **87** | 2 954 192 B |
+| `neon-drift` | 1.1.0 | **0.5.4** (`v0.5.4`) | **407** | 1 495 608 B |
+| `giochi-tower` | 0.1.0 | **0.5.4** (`v0.5.4`) | **266** | 2 116 688 B |
+| `giochi-defender` | 0.2.0 | **0.5.4** (`v0.5.4`) | **333** | 1 837 832 B |
+
+> **As quatro cópias vendorizadas estão na `v0.5.4`** (a última release estável,
+> tag `9eddac0`), sincronizadas em 03/12/2026: testes iguais ou maiores em todos,
+> binário `aarch64` reconstruído. O que a cópia exigiu, o delta visual medido do
+> `neon-drift` (±3/255, explicado) e o que fica para a próxima estão em
+> [`docs/ENGINE-UPDATE.md`](./docs/ENGINE-UPDATE.md).
+>
+> Os quatro **também foram verificados no X55** em 13/12/2026, na imagem
+> `1263fc6` (a primeira cujo `libSDL2` gira sozinho): os quatro desenham em
+> 1280×720 e nenhum gira o próprio conteúdo — ver [§4.2](#42-a-rotação-é-do-toolkit--o-jogo-não-gira-o-próprio-conteúdo).
+> As contagens de teste incluem as guardas de rotação e o filtro de contrato de
+> entrada (issues #7 e #2).
 
 Todos os quatro são **Rust + SDL2 + GLES 2.0**, alvo `aarch64-unknown-linux-gnu`
 (consoles Linux com KMSDRM). O `x86_64` é a **bancada de medição**, não um alvo —
@@ -327,6 +339,37 @@ do repositório, não é versionada e não muda o alvo.
 
 ---
 
+### 4.2 A rotação é do toolkit — o jogo não gira o próprio conteúdo
+
+Desde a imagem `1263fc6` do `GIOCHI-SYSTEM` (patch `b4f2244`, 05/12/2026) o
+`libSDL2` lê a propriedade DRM `panel orientation` e **apresenta o quadro
+girado**: num painel 720×1280 o app recebe uma janela **1280×720**. Quem gira
+de novo fica **180° fora** — pior que o defeito original, e com o sintoma
+apontando para o sistema.
+
+A regra, e ela vale para qualquer jogo novo:
+
+1. **o app não gira o próprio conteúdo enquanto rodar por SDL2**;
+2. a última palavra é o formato da **janela** que o SDL entregou, não o que
+   `/etc/giochi/rotacao` ou `fbcon/rotate` declaram — arquivo é intenção, janela
+   é fato;
+3. numa imagem **sem** o patch a janela é o painel (retrato) e o jogo gira como
+   antes: a guarda não pode ser um `if` de imagem.
+
+Medido no X55 em 13/12/2026 (imagem `1263fc6`):
+
+| Jogo | Antes | Depois |
+| --- | --- | --- |
+| `neon-drift` | `rotação Ccw90 (sistema (fbcon/rotate))`, projeto **720×1280** dentro de 1280×720 | `rotação Nenhuma (janela paisagem (o toolkit girou))`, projeto 1280×720 |
+| `cobrinha` | mesma cadeia (o `ui-sdl` é cópia deliberada) | `projeto 1280x720, rotação Nenhuma (...)` |
+| `giochi-tower`, `giochi-defender` | `WARN ... the picture will be turned` | `INFO ... the toolkit rotated the present and delivers a landscape mode` |
+
+Onde está: `crates/ui-sdl/src/video.rs::aplicar_guarda` (cobrinha e neon-drift)
+e `vendor/giochi-engine/src/platform/sdl.rs` (tower e defender — **adição
+local** deste vendor, declarada nos três lugares do §2 e proposta ao
+`GIOCHI-ENGINE-3D`). O recorte das regras de engenharia adotadas, com o que
+**não** foi testado em cada jogo, é [`docs/regras.md`](./docs/regras.md).
+
 ## 5. As citações `AGENTS.md §NN` espalhadas no código
 
 O código tem comentários do tipo `(AGENTS.md §24)` ou `(regra R1 do §25)`. Esses
@@ -442,7 +485,8 @@ feature e vale o `default` (`sdl2-bundled`).
 ## 8. Vendor: atualizar e o que nunca fazer
 
 Atualizar a engine de um jogo é **copiar de novo**, de propósito, e num commit
-que diz isso:
+que diz isso. A atualização pendente (todas as cópias → `v0.5.4`) tem plano,
+ordem e critério de pronto em [`docs/ENGINE-UPDATE.md`](./docs/ENGINE-UPDATE.md).
 
 ```bash
 git -C ../GIOCHI-ENGINE-3D archive <commit> giochi-engine giochi-engine-3d \
@@ -515,11 +559,14 @@ diagnóstico nem abrir issue duplicada.
 | Repositório | Tema | Estado |
 | --- | --- | --- |
 | `GIOCHI-APP` | `.giochi` não leva `config/` nem `assets/`; `giochi-tower` instalado pela loja não abre | corpo pronto, **a submeter** |
-| `GIOCHI-SYSTEM` | `/run/giochi` nunca é criada; o `touch .../dev-free-console` do README do `neon-drift` falha e o DRM não é libertado | corpo pronto, **a submeter** |
+| `GIOCHI-SYSTEM` | `/run/giochi` não existe no arranque: o `touch .../dev-free-console` do README do `neon-drift` falha sem `mkdir -p`, e o DRM não é libertado | **confirmado de novo** no X55 e no R35S em 03/12/2026 (nos dois foi preciso `mkdir -p /run/giochi` antes do `touch`); corpo pronto, **a submeter** |
+| `GIOCHI-SYSTEM` | ~~o flip do KMSDRM soma ao desenho~~ — **era o jogo**: `relogio.rs` dormia `intervalo` com o quadro atrasado, +13,3 ms por quadro | [`#20`](https://github.com/xtrempkch-droid/GIOCHI-SYSTEM/issues/20) — a sonda da equipa dona (`scripts/kmsdrm-flip-probe.{c,sh}`) provou o *pipelining* e expôs o defeito; **corrigido no `neon-drift`** (R35S 30,9 → 41,0 fps). Resposta na issue. Só a rotação por pixel no X55 fica em aberto |
 
-Os corpos completos estão fora do repositório, na pasta de sessão do agente
-(`files/issue-GIOCHI-APP-pacote-sem-runtime.md` e
-`files/issue-GIOCHI-SYSTEM-run-giochi-ausente.md`). Cada um segue os seis campos
+O corpo do flip **está versionado** em
+`neon-drift/docs/PENDENCIA-PLATAFORMA-FLIP.md` (é o que a `#20` reproduz). Os
+outros dois estavam numa pasta de sessão do agente que **não sobreviveu** — quem
+for submetê-los tem de os reescrever a partir do que está nesta tabela e nos
+`README.md` dos jogos. Cada um segue os seis campos
 da [R2](#3-r2--qualquer-alteração-fora-daqui-vira-issue).
 
 ### Abrir issue depende de um clique humano
@@ -559,3 +606,148 @@ bash scripts/aparelho.sh subir
 
 Quando a issue for resolvida a montante, a sincronização do `vendor/` (ou a
 imagem nova) é que tira este registo daqui — e a linha da tabela muda de estado.
+
+---
+
+## 12. Ferramentas de diagnóstico
+
+Ficam em [`tools/`](./tools) e seguem o padrão do sistema (`metadata.json` +
+`capa.png` + `bin/`), o que as torna instaláveis como app pela loja.
+
+| Ferramenta | O que faz |
+| --- | --- |
+| `tools/testa-botoes` | Pede os botões **um de cada vez** e confirma cada um contra o `/etc/giochi/buttons.map`; grava o veredicto em `pressoes.log`. Desenha no `/dev/fb0`, que não pede DRM master: corre **com o launcher vivo** |
+
+O `giochi-buttons` do GIOCHI-SYSTEM já diz o que o kernel emite, mas escreve no
+terminal — e num handheld não há terminal visível. O `testa-botoes` é o que
+faltava entre "o kernel emite o código" e "o jogo reage".
+
+**A coluna do mapa é a que importa.** Foi ela que teria mostrado em segundos o
+defeito do `cobrinha` (1.1.2): o mapa diz `a = BTN_EAST`, o jogo dizia
+`BTN_SOUTH` = A, e a tela mostra `A` e `305` juntos.
+
+### O log é o entregável, não a captura de tela
+
+Tentar ler a tela por SSH custou uma sessão inteira e não funcionou: o `/dev/fb0`
+sob KMSDRM devolve lixo, o `--dump-frame` do launcher abre outro processo, e duas
+capturas com e sem o app deram **0 pixels de diferença**. A sequência guiada
+resolve o mesmo problema pelo lado certo — quem tem o aparelho na mão prime os
+botões, e o que se lê é texto:
+
+```text
+A codigo=305 no=Giochi Gamepad | A esperado=305 obtido=305 OK
+B codigo=304 no=Giochi Gamepad | B esperado=305 obtido=304 ERRO (veio A)
+FIM 10/10 ok, 0 erro(s)
+```
+
+Fica em `/user/apps/testa-botoes/pressoes.log` (ao lado do binário, para
+sobreviver a reinício; `/tmp` só como último recurso). Um botão que nunca chega
+não trava: ao terceiro erro o passo é dado por perdido e a sequência segue, para
+que uma passada dê veredicto sobre **todos** os botões.
+
+**Premissa de uso: quem usa o aparelho não tem SSH aberto, e quem lê o log não
+está lá na hora.** O ficheiro tem de bastar-se. Por isso cada linha leva hora,
+`pedia=` (o que a tela estava a pedir), `veio=` (o botão), `codigo=`, `no=`
+(contrato ou driver) e o veredicto já calculado; e o fecho diz `FIM n/total` ou
+`interrompido em n/total`. A ausência das duas linhas de fecho é a única
+informação que um `SIGKILL` permite.
+
+Não vale a pena tentar acompanhar em tempo real por SSH: o aparelho está na mão
+de quem joga, e uma sessão aberta a ler `stderr` enquanto se prime mede a minha
+latência, não a do aparelho.
+
+### A rotação do painel não vem do framebuffer
+
+O painel do X55 é **720×1280 em retrato** e o aparelho usa-se na horizontal, com
+`fbcon=rotate:3` no `/proc/cmdline`. Essa rotação vale para o console do kernel,
+**não** para quem escreve no `/dev/fb0`: escrito directamente, o texto sai
+deitado. A ferramenta lê o `fbcon=rotate:N` e roda o quadro ao gravar.
+
+Medido no X55 em 17/11/2026: sem rodar, a barra de progresso corria ao longo da
+altura; com a rotação 3, o quadro físico tem o texto rodado 90° e é isso que o
+faz aparecer direito para quem segura o aparelho na horizontal. No R35S o
+`fbcon=rotate` **não foi medido** (o aparelho estava desligado quando isto se
+escreveu); a leitura do `/proc/cmdline` é a mesma nos dois, e num painel 640×480
+já em paisagem o valor esperado é 0 — que é identidade.
+
+### Verificar a ferramenta sem mãos no aparelho
+
+Um injetor uinput que se chama `Giochi Gamepad` é o único nó do contrato quando
+o `giochi-gamepad` está parado, e por isso serve de entrada de prova. O que não
+é óbvio é **ler o resultado**: o `/dev/fb0` do R35S é **640×480, stride 2560,
+32 bpp** (confirmado com `fbset` e `/sys/class/graphics/fb0/{virtual_size,stride}`),
+e um dump de 1 228 800 B dá exactamente 480 linhas. Interpretar a imagem com a
+largura errada — 720, do painel do X55 — desalinha cada linha e o texto sai
+ilegível; foi o que aconteceu antes de se medir a geometria.
+
+Medido assim, com `A` (305) e `UP` (544) premidos ao mesmo tempo: a tela mostra
+`A+UP`, caixa de `x 248..385` (138 px, o que `largura_texto("A+UP", 6)` prevê),
+e `ULTIMO: UP` em baixo. O combo é o caso que uma captura de um só botão não
+cobre, e é o que interessa ao `neon-drift`, onde duas fontes de entrada se somam.
+
+**Antes de optimizar, medir o que o utilizador quer dizer.** O sintoma
+reportado foi "a resposta é tão demorada que não dá para saber qual botão estou
+apertando". A medição mostrou **3,2 ms por quadro** — o desenho não era lento. O
+defeito era o layout: o botão premido estava em escala 4 e desaparecia ao largar,
+enquanto o pedido da sequência ocupava o lugar de honra em escala 7. A
+informação ia-se com o dedo.
+
+O que era lento de facto: o laço redesenhava e escrevia o framebuffer inteiro a
+cada 33 ms com a tela parada (1,2 MB no R35S, 3,6 MB no X55, mais um `malloc`
+por quadro no X55). Agora só desenha quando o estado muda — **0 quadros** com a
+tela parada, contra ~30 por segundo antes.
+
+Corolário que vale para os jogos: "está lento" pode ser "está a mostrar a coisa
+errada no lugar errado". Medir o custo do quadro é o primeiro passo, mas o
+segundo é perguntar **o que** a tela mostra e por quanto tempo.
+
+**O nó do contrato pode aparecer depois do app.** Medido no X55 em 17/11/2026,
+no arranque pela loja: o launcher lança o app antes de o `giochi-gamepad` criar o
+nó virtual, e a ferramenta lia `gpio-keys-control`. Ela agora volta a procurar a
+cada 2 s enquanto não houver contrato — mas a lição vale para os **jogos**, que
+abrem os nós uma vez no arranque e não re-procuram: um jogo lançado muito cedo
+fica a ler os nós do driver.
+
+**Cuidado ao matar o `giochi-gamepad` para o teste:** ele não volta sozinho
+enquanto o `dev-free-console` existir, e depois de o apagar é preciso reiniciá-lo
+por `/etc/init.d/S52gamepad`. Medido no X55: ficou morto, e a ferramenta passou a
+ler os nós físicos (`rk805 pwrkey`, `adc-joystick`, `gpio-keys-control`) em vez do
+contrato — o log mostrava `no=r36s_Gamepad`, que é o sintoma.
+
+---
+
+## 13. Pendências internas (não são issues — o código é nosso)
+
+| Item | Estado |
+| --- | --- |
+| ~~`neon-drift` soma a máscara do evdev à do `SDL_GameController`~~ | **corrigido** (issue #2): `entrada_jogo::dono` escolhe **uma** fonte por quadro e `mascara_dos_botoes` nunca soma; a máscara do contrato é separada da física (`evdev::Botoes`), e o `--json` publica `botoes_de` |
+| `giochi-defender` abria todos os `event*` | **corrigido em 13/12/2026** (issue #2): `input_evdev::escolher_fonte` abre só o `Giochi Gamepad` quando existe, com teste; medido no X55 |
+| `cobrinha`: overlay de diagnóstico só no `F1` | num handheld é inalcançável (pendência R4 registada no README do jogo) |
+| `neon-drift`: fixa códigos de botão em vez de ler o `buttons.map` | hoje acerta por construção, mas um aparelho que troque `a`/`b` no mapa quebrá-lo-ia — ver abaixo |
+| **`target/` está versionado** em `cobrinha` (4 803), `giochi-tower` (9 132) e `neon-drift` (9 139) — 22 074 ficheiros de cache de build no índice | contradiz directamente o [§8](#8-vendor-atualizar-e-o-que-nunca-fazer) ("cache de build não é fonte"). Não se corrige a meio de outra tarefa: são 22 mil `git rm --cached` num commit próprio, e `cobrinha`/`neon-drift` também não têm `.gitignore` para impedir o retorno |
+
+### O que **não** é pendência, e por quê
+
+Nenhum dos outros três jogos tem o defeito de `a`/`b` trocados, apesar de o
+`defender` e o `cobrinha` enumerarem todos os nós (o tower usa o gamepad da
+engine). Cada um escapou por um motivo diferente, e vale registá-los porque
+explicam por que só o `cobrinha` quebrou:
+
+- o `defender` guarda **nível** por código (`pressionado.insert(codigo, valor)`),
+  e deriva as bordas comparando com o quadro anterior. Evento duplicado escreve
+  o mesmo valor na mesma chave — é idempotente. Medido no R35S pelo dono: os
+  botões funcionam. Ele também lê o `/etc/giochi/buttons.map` por **nome**
+  (`nivel("a")`, `nivel("b")`), então nunca sofreu a troca de `a`/`b`;
+- o `neon-drift` fixa códigos, mas nomeia-os pela **direção física** (`LESTE` =
+  305, `SUL` = 304) e mapeia `LESTE` → acelerar/aceitar, `SUL` → frear. Com o
+  mapa do sistema (`a = BTN_EAST`, `b = BTN_SOUTH`) isso dá `a` = acelerar e
+  `b` = frear, que é o que o jogador espera. Acertou por construção, não por ler
+  o contrato — um aparelho que troque `a`/`b` no mapa quebrá-lo-ia;
+- o `cobrinha` empurrava **ações** para uma fila, e **fixava os códigos**
+  (`BTN_SOUTH` = confirmar). A troca de `a`/`b` do mapa do sistema quebrava-o, e
+  não quebrava o `defender`. Corrigido em 17/11/2026 (1.1.2): passou a ler o
+  mapa.
+
+**A lição**: enumerar todos os nós é desperdício, mas o que quebra um jogo é
+**fixar código de hardware** em vez de ler o contrato. Antes de "corrigir" o
+`defender`, medir se ele está quebrado — o modelo de consumo salva-o.

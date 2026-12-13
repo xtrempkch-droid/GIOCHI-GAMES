@@ -40,16 +40,29 @@
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
 
+pub mod animation;
 pub mod assets;
 pub mod audio;
 pub mod core;
+#[cfg(feature = "devtools")]
+pub mod devtools;
 pub mod error;
+#[cfg(feature = "hot_reload")]
+pub mod hot_reload;
+pub mod i18n;
 pub mod input;
 pub mod math;
+pub mod nav;
+pub mod particles;
 pub mod perf;
+#[cfg(feature = "physics-2d")]
+pub mod physics;
 pub mod platform;
 pub mod render;
+pub mod save;
 pub mod scene;
+#[cfg(feature = "devtools")]
+pub mod ui;
 
 pub(crate) mod handle_registry;
 
@@ -59,9 +72,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Major component of [`VERSION`].
 pub const VERSION_MAJOR: u32 = 0;
 /// Minor component of [`VERSION`].
-pub const VERSION_MINOR: u32 = 4;
+pub const VERSION_MINOR: u32 = 5;
 /// Patch component of [`VERSION`].
-pub const VERSION_PATCH: u32 = 0;
+pub const VERSION_PATCH: u32 = 4;
 
 /// Version of **part I** of the C ABI (the 2D surface), described by
 /// `docs/C_ABI_CONTRACT.md` §1–§7.
@@ -78,22 +91,43 @@ pub const fn version_packed() -> u32 {
     (VERSION_MAJOR << 16) | (VERSION_MINOR << 8) | VERSION_PATCH
 }
 
+pub use crate::animation::{
+    AnimationError, AnimationFrame, AnimationStateMachine, Easing, PlaybackMode, SpriteAnimation,
+    Tween,
+};
 pub use crate::assets::{asset_size, read_asset, ResourceManager, MAX_ASSET_SIZE};
-pub use crate::audio::{AudioSystem, MusicHandle, MusicState, SoundHandle};
-pub use crate::core::engine::{Engine, EngineConfig, RunStats, DEFAULT_CLEAR_COLOR};
+pub use crate::audio::{AudioSystem, Bus, MusicHandle, MusicState, SoundHandle};
+pub use crate::core::engine::{
+    Engine, EngineConfig, PresentationMode, RunStats, DEFAULT_CLEAR_COLOR,
+};
 pub use crate::core::game_loop::{GameLoop, FIXED_TIMESTEP, MAX_FRAME_TIME, MIN_FIXED_TIMESTEP};
 pub use crate::core::time::{FrameClock, Time};
+#[cfg(feature = "devtools")]
+pub use crate::devtools::{CommandRegistry, Console, DebugDraw, DevFlags, DevTools};
 pub use crate::error::{codes, GiochiError, GiochiResult};
+pub use crate::i18n::{Catalogue, Language, Translator};
 pub use crate::input::{Input, KeyboardState, MouseState};
 pub use crate::math::{Color, Rect, Vec2};
+pub use crate::nav::{GridPoint, NavGrid, PathOptions};
+pub use crate::particles::{
+    AreaEmitter, CircleEmitter, Curve, CurveError, CurveValue, Interpolation, Keyframe,
+    LineEmitter, ParticleConfig, ParticleEmitter, ParticleError, ParticleRng, ParticleSystem,
+    PointEmitter,
+};
 pub use crate::perf::{DebugOverlay, FrameCounters, FrameStats, FrameTimeSummary, Profiler};
+pub use crate::platform::rotation::{fbcon_rotate_value, panel_rotation, PanelRotation};
 pub use crate::platform::sdl::{quit_signal, sdl_version, Platform, QuitSignal, VideoDriverChoice};
 pub use crate::platform::window::{Window, WindowConfig};
 pub use crate::render::{
     AtlasRegion, Camera, RenderContext, Sprite, SpriteBatch, SpriteBatchConfig, TextureAtlas,
     TextureHandle, TextureRegistry, TextureSize,
 };
+pub use crate::save::{Loaded, SaveError, SaveRequest, SaveSlots, SlotInfo};
 pub use crate::scene::{EmptyScene, Scene, SceneHandle, SceneManager, SceneTransition};
+#[cfg(feature = "devtools")]
+pub use crate::ui::{
+    Button, Checkbox, ComboBox, Image, ProgressBar, Slider, TextInput, Theme, ThemeKind, Ui,
+};
 
 #[cfg(test)]
 mod tests {
@@ -107,6 +141,21 @@ mod tests {
 
     #[test]
     fn version_is_packed_as_major_minor_patch() {
-        assert_eq!(version_packed(), 0x00_04_00);
+        // Derived from the constants rather than pinned to a literal: a bump is a
+        // release chore, and this test used to fail on every one of them, which made
+        // `cargo test` red for a change that was correct.
+        assert_eq!(
+            version_packed(),
+            (VERSION_MAJOR << 16) | (VERSION_MINOR << 8) | VERSION_PATCH
+        );
+        assert_eq!(
+            version_packed(),
+            format!("{VERSION_MAJOR}.{VERSION_MINOR}.{VERSION_PATCH}")
+                .split('.')
+                .enumerate()
+                .fold(0u32, |packed, (shift, part)| {
+                    packed | (part.parse::<u32>().expect("numeric") << (16 - 8 * shift))
+                })
+        );
     }
 }

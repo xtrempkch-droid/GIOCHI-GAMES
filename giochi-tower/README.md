@@ -80,6 +80,29 @@ Não faz (ainda): animação nos modelos, áudio por evento, predição de rede 
 entrada por evdev do aparelho (M5). O estado atual, com números medidos, está em
 [`STATUS.md`](STATUS.md).
 
+## Rotação e entrada: o que mudou em 13/12/2026
+
+Duas regras da imagem nova chegaram a este jogo:
+
+1. **O toolkit gira; o jogo não.** Desde a imagem `1263fc6` o `libSDL2` apresenta
+   o quadro girado sozinho (painel 720×1280 entregue como janela 1280×720). O
+   aviso da engine que dizia `the picture will be turned` virou mentira e passou
+   a olhar o **modo entregue** — só avisa quando ninguém girou de fato. Medido no
+   X55:
+
+   ```text
+   antes   WARN  the panel reports rotation 90° counter-clockwise (fbcon=Some(3)); ...
+                 so the picture will be turned
+   depois  INFO  the panel reports rotation 90° counter-clockwise; the toolkit
+                 rotated the present and delivers a landscape mode, so the engine draws upright
+   ```
+
+   É **adição local deste vendor** (`vendor/giochi-engine/src/platform/sdl.rs` e
+   o comentário do `rotation.rs`), declarada para não se perder na próxima
+   sincronização — a proposta foi para o GIOCHI-ENGINE-3D.
+
+2. **Uma fonte de entrada: o `Giochi Gamepad`.** O `giochi-tower` não lê evdev: usa o gamepad da engine, que pelo `gamecontrollerdb` da imagem abre o nó virtual (`gamepad conectado: 'Giochi Gamepad'`, medido no X55). Com o contrato presente não há mapa próprio a escrever nem soma de fontes.
+
 ## Estrutura
 
 ```text
@@ -190,6 +213,12 @@ cargo build --release --target aarch64-unknown-linux-gnu --features sdl2-bundled
 ## Rodar
 
 ```bash
+> **Engine: `v0.5.4`** (tag `9eddac0`), sincronizada em 03/12/2026 — salto de duas
+> minor (0.3.1 → 0.5.4) que compilou e passou os 266 testes **sem uma alteração
+> de código**. A cópia vive em [`vendor/`](./vendor/); o repositório da engine
+> continua somente leitura (R1). O plano da atualização e o que ficou para a
+> próxima estão em [`../docs/ENGINE-UPDATE.md`](../docs/ENGINE-UPDATE.md).
+
 # bancada de x86_64 (usa o SDL2 do sistema) — medir, não entregar (R4)
 cargo run --release
 

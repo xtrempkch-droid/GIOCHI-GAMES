@@ -44,6 +44,7 @@
 #![warn(missing_docs)]
 #![warn(rust_2018_idioms)]
 
+pub mod camera;
 pub mod context;
 pub mod game;
 #[cfg(feature = "hot_reload")]
@@ -54,6 +55,9 @@ pub mod particles;
 #[cfg(feature = "physics-3d")]
 pub mod physics;
 pub mod render3d;
+// Phase 26.5/27: the scene format. Data only — no GL, no window — so the editor and a
+// game can read the same file (ADR-063).
+pub mod scene;
 pub mod shader;
 #[cfg(feature = "hud")]
 pub mod ui;
@@ -61,11 +65,13 @@ pub mod ui;
 mod error;
 mod registry;
 
+pub use camera::{CameraDirector, CameraKey, CutsceneCamera, Easing, FollowCamera, ShakeCamera};
 pub use error::{Error3D, Result3D};
 pub use particles::BillboardParticleSystem;
 pub use render3d::{
-    sanitise_scale, scaled_size, DirectionalLight, InstancedRenderer, MeshHandle, RenderContext3D,
-    ShaderHandle, TextureHandle, Upscaler, MAX_SCALE, MIN_SCALE,
+    sanitise_scale, scaled_size, Bloom, DirectionalLight, Fog, InstancedRenderer, MeshHandle,
+    RenderContext3D, ShaderHandle, TextureHandle, Upscaler, FORCE_NO_CULLING_ENV, MAX_SCALE,
+    MIN_SCALE, RENDER_SCALE_ENV,
 };
 
 /// Semantic version of the crate, as declared in `Cargo.toml`.

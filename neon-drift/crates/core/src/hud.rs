@@ -11,6 +11,7 @@
 //! O desenho recebe `String` e desenha; não decide nada.
 
 use crate::fonte::largura_texto;
+use crate::i18n::{texto, Chave, Idioma};
 
 /// Tempo no formato `M:SS.d` (ex.: `1:05.3`).
 ///
@@ -50,15 +51,18 @@ pub fn pontos(valor: u32) -> String {
     saida
 }
 
-/// `VOLTA 1/2`.
-pub fn volta(atual: u32, total: u32) -> String {
+/// `VOLTA 1/2` (ou `LAP 1/2`, conforme o idioma).
+pub fn volta(atual: u32, total: u32, idioma: Idioma) -> String {
     let atual = atual.min(total);
-    format!("VOLTA {atual}/{total}")
+    let rotulo = texto(idioma, Chave::HudVolta);
+    format!("{rotulo} {atual}/{total}")
 }
 
-/// `POS 1/4`.
-pub fn posicao(posicao: usize, total: usize) -> String {
-    format!("POS {posicao}/{total}")
+/// `POS 1/4`. A abreviação é a mesma nas duas línguas; a chave existe para o
+/// dia em que deixar de ser.
+pub fn posicao(posicao: usize, total: usize, idioma: Idioma) -> String {
+    let rotulo = texto(idioma, Chave::HudPos);
+    format!("{rotulo} {posicao}/{total}")
 }
 
 /// Multiplicador de combo: `x3`.
@@ -274,9 +278,13 @@ mod testes {
 
     #[test]
     fn volta_e_posicao_nao_passam_do_total() {
-        assert_eq!(volta(1, 2), "VOLTA 1/2");
-        assert_eq!(volta(3, 2), "VOLTA 2/2");
-        assert_eq!(posicao(1, 4), "POS 1/4");
+        assert_eq!(volta(1, 2, Idioma::PtBr), "VOLTA 1/2");
+        // O rótulo é do catálogo, não um literal: o teste falha se alguém
+        // "traduzir" o HUD sem mexer na tabela, ou vice-versa.
+        assert_eq!(volta(1, 2, Idioma::En), "LAP 1/2");
+        assert_eq!(posicao(3, 4, Idioma::En), "POS 3/4");
+        assert_eq!(volta(3, 2, Idioma::PtBr), "VOLTA 2/2");
+        assert_eq!(posicao(1, 4, Idioma::PtBr), "POS 1/4");
     }
 
     #[test]
@@ -406,8 +414,8 @@ mod testes {
             tempo(65.3),
             velocidade(223.0),
             pontos(12340),
-            volta(1, 2),
-            posicao(1, 4),
+            volta(1, 2, Idioma::PtBr),
+            posicao(1, 4, Idioma::PtBr),
             combo(3),
             porcentagem(0.72),
             "DRIFT".to_string(),

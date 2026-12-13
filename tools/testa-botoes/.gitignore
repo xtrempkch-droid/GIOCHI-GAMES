@@ -1,0 +1,5 @@
+# Cache de build e a cópia compilada da engine. O `vendor/` é fonte (cópia de
+# um commit, ver README), e `AGENTS.md` §8 é explícito: `vendor/target` nunca é
+# versionado.
+/target/
+/vendor/target/

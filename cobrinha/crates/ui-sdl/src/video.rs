@@ -2,13 +2,22 @@
 //!
 //! ## O sistema manda, o app obedece
 //!
+//! ## O toolkit pode girar antes de nós
+//!
 //! O X55 tem painel **retrato** (720×1280) e o console desenha **paisagem**. A
 //! informação de como girar não está no app: está em `fbcon=rotate:N` no cmdline
 //! do kernel, exposto em `/sys/class/graphics/fbcon/rotate`. Um app que fixa o
 //! sentido acerta num aparelho e erra no seguinte — já aconteceu aqui.
 //!
+//! Desde a imagem de 05/12/2026 (GIOCHI-SYSTEM `b4f2244`) o `libSDL2` lê a
+//! propriedade DRM `panel orientation` e **apresenta girado**: o app recebe uma
+//! janela 1280×720 mesmo num painel 720×1280. Quem gira duas vezes fica 180°
+//! fora, então a última palavra é o formato da **janela** que o SDL entregou.
+//!
 //! Precedência: `GIOCHI_ROTATE` → `/user/.config/giochi/rotation` →
-//! `fbcon/rotate` → dedução pelo formato do painel.
+//! `fbcon/rotate` → dedução pelo formato do painel — e depois **a janela
+//! decide**: se o SDL entregou uma janela paisagem, o toolkit já girou e o jogo
+//! não gira (ver [`aplicar_guarda`], issue #7).
 //!
 //! ## Escala 1,0 sempre
 //!
@@ -94,12 +103,74 @@ fn deduzir(largura: u32, altura: u32) -> Rotacao {
     }
 }
 
+/// A janela que o SDL entregou já vem girada pelo toolkit?
+///
+/// A imagem do GIOCHI-SYSTEM de 05/12/2026 (commit `b4f2244`, SDL2 2.30.12 com
+/// o patch `0001-kmsdrm-rotacao-do-painel`) lê a propriedade DRM
+/// `panel orientation` e gira no `SwapWindow`. Num painel 720×1280 o app recebe
+/// **1280×720** e desenha em paisagem; girar de novo dá **180° fora**.
+///
+/// A pergunta certa é o formato da **janela**, não o que o arquivo declara: se o
+/// toolkit girou, a janela veio paisagem. Numa imagem sem o patch a janela é o
+/// painel (retrato) e o jogo tem de girar — é o que [`aplicar_guarda`] decide.
+///
+/// Só 90° e 270° são guardados: são os que trocam os eixos. Um 180° declarado
+/// num painel paisagem continua valendo (e este módulo nem o aceita — ver
+/// [`do_numero`]).
+pub fn toolkit_ja_girou(largura: u32, altura: u32) -> bool {
+    largura > altura
+}
+
+/// A rotação que o desenho deve aplicar, depois de olhar a janela.
+///
+/// Medido no X55 em 13/12/2026: o jogo decidia `Ccw90` pelo `fbcon/rotate=3` e
+/// desenhava projeto 720×1280 dentro de uma janela 1280×720 — a interface saía
+/// deitada. Com a guarda, `projetar` devolve o mesmo 1280×720 da janela.
+///
+/// A regra nunca **inventa** giro: se o arquivo não pede nenhum e a janela é
+/// retrato, continua sem giro (aí o defeito é de quem entregou a janela).
+pub fn aplicar_guarda(declarada: Rotacao, largura: u32, altura: u32) -> Rotacao {
+    match declarada {
+        Rotacao::Nenhuma => Rotacao::Nenhuma,
+        Rotacao::Cw90 | Rotacao::Ccw90 if toolkit_ja_girou(largura, altura) => Rotacao::Nenhuma,
+        outra => outra,
+    }
+}
+
 /// Qual rotação usar, e de onde veio a decisão (para o log de abertura).
 ///
 /// `confiar_no_sistema` é falso quando o painel foi **simulado** (`--tamanho`):
 /// nesse caso o `fbcon/rotate` do PC não descreve o painel pedido, e obedecê-lo
 /// faria o teste de 720×1280 desenhar em paisagem — o oposto do aparelho.
+///
+/// A decisão passa sempre por [`aplicar_guarda`]: numa imagem cujo SDL2 gira
+/// sozinho, nenhum jogo deve girar o próprio conteúdo (issue #7).
 pub fn resolver(largura: u32, altura: u32, confiar_no_sistema: bool) -> (Rotacao, &'static str) {
+    let (declarada, fonte) = resolver_declarada(largura, altura, confiar_no_sistema);
+    decidir_com_janela(declarada, fonte, largura, altura)
+}
+
+/// Aplica a guarda à decisão dos arquivos, e troca a origem quando ela muda.
+///
+/// Separado de [`resolver`] porque a origem é o que o log de abertura mostra:
+/// um `Ccw90` que virou `Nenhuma` tem de dizer **por quê**, senão a próxima
+/// sessão procura um arquivo que não é o culpado.
+fn decidir_com_janela(
+    declarada: Rotacao,
+    fonte: &'static str,
+    largura: u32,
+    altura: u32,
+) -> (Rotacao, &'static str) {
+    let efetiva = aplicar_guarda(declarada, largura, altura);
+    if efetiva == declarada {
+        (declarada, fonte)
+    } else {
+        (efetiva, "janela paisagem (o toolkit girou)")
+    }
+}
+
+/// A rotação que os arquivos pedem, **sem** olhar a janela.
+fn resolver_declarada(largura: u32, altura: u32, confiar_no_sistema: bool) -> (Rotacao, &'static str) {
     if let Ok(texto) = std::env::var("GIOCHI_ROTATE") {
         if let Some(r) = Rotacao::do_valor(&texto) {
             return (r, "GIOCHI_ROTATE");
@@ -273,6 +344,54 @@ mod testes {
         // e diria que o aparelho está certo quando não está.
         let (rot, fonte) = resolver(720, 1280, false);
         assert_eq!(rot, Rotacao::Ccw90, "fonte {fonte}");
+    }
+
+    #[test]
+    fn janela_paisagem_zera_o_giro_declarado() {
+        // O caso medido no X55 em 13/12/2026: `fbcon/rotate=3` e o `libSDL2`
+        // da imagem já apresentando girado — a janela chega 1280x720. Girar de
+        // novo põe a interface deitada (180° fora).
+        for declarada in [Rotacao::Cw90, Rotacao::Ccw90] {
+            assert_eq!(
+                aplicar_guarda(declarada, 1280, 720),
+                Rotacao::Nenhuma,
+                "{declarada:?} com janela paisagem tem de virar Nenhuma"
+            );
+        }
+    }
+
+    #[test]
+    fn janela_retrato_mantem_o_giro_declarado() {
+        // Imagem sem o patch: a janela é o painel, e o jogo é quem gira.
+        assert_eq!(aplicar_guarda(Rotacao::Ccw90, 720, 1280), Rotacao::Ccw90);
+        assert_eq!(aplicar_guarda(Rotacao::Cw90, 480, 640), Rotacao::Cw90);
+    }
+
+    #[test]
+    fn a_guarda_nao_inventa_giro() {
+        // Arquivo diz zero e a janela é retrato: continua zero. Inventar giro
+        // aqui acertaria num aparelho e erraria no seguinte.
+        assert_eq!(aplicar_guarda(Rotacao::Nenhuma, 720, 1280), Rotacao::Nenhuma);
+        assert_eq!(aplicar_guarda(Rotacao::Nenhuma, 1280, 720), Rotacao::Nenhuma);
+    }
+
+    #[test]
+    fn o_resolver_recusa_girar_janela_paisagem() {
+        // O caminho do X55, ponta a ponta: os arquivos declaram `Ccw90` (o
+        // `fbcon/rotate=3`) e a janela chega 1280x720. A decisão sai Nenhuma,
+        // o projeto é o próprio painel, e a origem diz que foi a janela.
+        let (rot, fonte) = decidir_com_janela(Rotacao::Ccw90, "sistema (fbcon/rotate)", 1280, 720);
+        assert_eq!(rot, Rotacao::Nenhuma);
+        assert_eq!(fonte, "janela paisagem (o toolkit girou)");
+        assert_eq!(projetar(rot, (1280, 720)), (1280, 720));
+    }
+
+    #[test]
+    fn a_origem_da_decisao_so_muda_quando_a_guarda_agiu() {
+        // Sem mudança, a origem é a dos arquivos: o log tem de continuar a
+        // apontar para `GIOCHI_ROTATE` quando foi ele que decidiu.
+        let (rot, fonte) = decidir_com_janela(Rotacao::Ccw90, "GIOCHI_ROTATE", 720, 1280);
+        assert_eq!((rot, fonte), (Rotacao::Ccw90, "GIOCHI_ROTATE"));
     }
 
     #[test]

@@ -1,0 +1,39 @@
+# Snapshot da GIOCHI-ENGINE 0.5.1 usado pelo Testa Botões.
+#
+# Copiada de GIOCHI-ENGINE-3D (commit 107321c) por `git archive`; nenhuma linha
+# do código foi alterada. As crates que este app não usa (capi, lua, net, demo,
+# editor, racer) não estão no snapshot.
+#
+# Este é o manifesto do workspace **da cópia**, e existe para que as duas crates
+# compiláveis fechem sozinhas: `rust-version`, versões e features vêm daqui, e
+# não do repositório da engine (que é somente leitura — regra R1).
+[workspace]
+resolver = "2"
+members = ["giochi-engine", "giochi-engine-3d"]
+
+[workspace.package]
+version = "0.5.1"
+edition = "2021"
+rust-version = "1.86"
+license = "MIT"
+authors = ["GIOCHI-SYSTEM contributors"]
+repository = "https://github.com/xtrempkch-droid/GIOCHI-SYSTEM"
+
+[workspace.dependencies]
+sdl2 = { version = "0.38", default-features = false, features = ["image", "mixer", "ttf", "unsafe_textures"] }
+glam = "0.34"
+thiserror = "2.0"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
+base64 = "0.22"
+criterion = { version = "0.8", features = ["html_reports"] }
+glow = "0.18"
+bytemuck = { version = "1", features = ["derive"] }
+tobj = "4"
+notify = "8"
+egui = "0.33.3"
+rapier2d = { version = "0.36", default-features = false, features = ["dim2", "f32", "std", "block-solver"] }
+rapier3d = { version = "0.36", default-features = false, features = ["dim3", "f32", "std", "block-solver"] }

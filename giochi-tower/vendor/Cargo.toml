@@ -53,7 +53,7 @@ resolver = "2"
 members = ["giochi-engine", "giochi-engine-3d", "giochi-net"]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.5.4"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -74,3 +74,16 @@ criterion = { version = "0.8", features = ["html_reports"] }
 glow = "0.18"
 bytemuck = { version = "1", features = ["derive"] }
 tobj = "4"
+# Production Pack (v0.5.3): `load_gltf` (`gltf` sem `import`, cujo `image` exige
+# MSRV 1.88), `base64` para os `data:` URI, `serde_json` para o loader.
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
+base64 = "0.23"
+serde_json = "1.0"
+# Features desligadas por omissão: `hot_reload`, `devtools`, `physics-*`.
+notify = "8"
+egui = "0.33.3"
+rapier2d = { version = "0.36", default-features = false, features = ["dim2", "f32", "std", "block-solver"] }
+rapier3d = { version = "0.36", default-features = false, features = ["dim3", "f32", "std", "block-solver"] }
+# `giochi-net` (laminar/mdns) só é compilado quando o jogo pede as features.
+laminar = "0.5"
+mdns-sd = "0.11"

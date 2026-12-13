@@ -11,10 +11,12 @@ use glow::HasContext;
 
 use crate::context::{GlContext, GlState, InstancingSupport};
 use crate::error::{Error3D, Result3D};
-use crate::math3d::{Camera3D, Color3D, Mat4, Transform3D};
+use crate::math3d::{BoundingSphere, Camera3D, Color3D, Frustum, Mat4, Transform3D, Vec3};
 use crate::mesh::{Mesh, Vertex};
 use crate::registry::HandleRegistry;
-use crate::render3d::{DirectionalLight, InstancedRenderer, Texture3D, Upscaler};
+use crate::render3d::{
+    Bloom, DirectionalLight, Fog, InstancedRenderer, Material, Texture3D, Upscaler,
+};
 use crate::shader::{BuiltinShader, Program};
 
 /// Opaque handle to a mesh. `0` is invalid.
@@ -36,6 +38,44 @@ pub type ShaderHandle = u64;
 /// `typedef uint64_t GiochiGlTextureHandle;` (`docs/C_ABI_CONTRACT.md` §9.5).
 pub type TextureHandle = u64;
 
+/// Forces CPU frustum culling off when set to `1`.
+///
+/// The A/B switch the device measurement needs: on an R35S the frame is vsync-capped, so
+/// the only observable difference is the number of draws submitted — and counting that
+/// from a game binary requires the two arms to be the same binary. Same pattern as
+/// [`FORCE_NO_VAO_ENV`](crate::mesh::FORCE_NO_VAO_ENV).
+pub const FORCE_NO_CULLING_ENV: &str = "GIOCHI_FORCE_NO_CULLING";
+
+/// Initial render scale, for a build that has no keyboard to press `F3`.
+///
+/// Parsed once in [`RenderContext3D::new`]; a value outside
+/// [`MIN_SCALE`](crate::render3d::upscale::MIN_SCALE)..=[
+/// `MAX_SCALE`](crate::render3d::upscale::MAX_SCALE) falls back to full resolution with a
+/// warning, and `set_render_scale` still wins afterwards. Documented in `docs/3D.md`.
+pub const RENDER_SCALE_ENV: &str = "GIOCHI_RENDER_SCALE";
+
+/// The scale requested by [`RENDER_SCALE_ENV`], if it is usable.
+fn render_scale_from_env() -> Option<f32> {
+    let value = std::env::var(RENDER_SCALE_ENV).ok()?;
+    let parsed = parse_render_scale(&value);
+    if parsed.is_none() {
+        log::warn!("{RENDER_SCALE_ENV}={value} is not a scale in 0.25..1.0; ignoring it");
+    }
+    parsed
+}
+
+/// Parses the variable's value. `1.0` and above mean "no scaling", which is `None`.
+fn parse_render_scale(value: &str) -> Option<f32> {
+    match value.trim().parse::<f32>() {
+        Ok(scale) if scale.is_finite() && scale > 0.0 && scale < 1.0 => Some(scale),
+        _ => None,
+    }
+}
+
+fn culling_allowed() -> bool {
+    !matches!(std::env::var(FORCE_NO_CULLING_ENV).as_deref(), Ok("1"))
+}
+
 /// The 3D renderer.
 ///
 /// Deliberately **not** `#[repr(C)]`: it holds a `glow::Context`, which cannot cross a
@@ -48,7 +88,24 @@ pub struct RenderContext3D {
     drawable_size: (u32, u32),
     /// The one light every draw in the frame is shaded with.
     light: DirectionalLight,
+    /// The distance fog every built-in shader applies. Disabled by default.
+    fog: Fog,
+    /// Whether draws outside the camera frustum are discarded on the CPU.
+    ///
+    /// On by default: it only ever removes work. A caller that wants the old
+    /// submit-everything behaviour (an A/B measurement, or a debug view of what the
+    /// driver clips) turns it off with [`RenderContext3D::set_frustum_culling`].
+    frustum_culling: bool,
+    /// Meshes discarded by the frustum since [`RenderContext3D::begin_frame`].
+    frame_culled_draws: u32,
+    /// Instances discarded by the frustum since the last frame.
+    frame_culled_instances: u32,
     meshes: HandleRegistry<Mesh>,
+    /// The OBJ file each mesh came from, when it came from one.
+    ///
+    /// Kept so a reload can rebuild the mesh without the caller tracking paths; a mesh
+    /// built from vertices in memory has no entry and cannot be reloaded.
+    mesh_sources: std::cell::RefCell<std::collections::HashMap<MeshHandle, std::path::PathBuf>>,
     shaders: HandleRegistry<Program>,
     /// Textures a mesh can sample. Separate from the 2D engine's `TextureRegistry`:
     /// those belong to a `sdl2::render` canvas, and this context draws with raw GLES
@@ -59,8 +116,13 @@ pub struct RenderContext3D {
     /// Stored as the requested scale rather than as a `bool` so a resize can rebuild the
     /// target at the same ratio instead of silently dropping back to 1.0.
     render_scale: Option<f32>,
-    /// Rebuilt on demand by `begin_frame`; `None` when no scale is set.
+    /// Rebuilt on demand by `begin_frame`; `None` when neither scale nor bloom needs it.
     upscaler: Option<Upscaler>,
+    /// Bloom settings, or `None` when the effect is off.
+    ///
+    /// Stored on the renderer rather than only on the upscaler because the target is
+    /// rebuilt on resize: a resize must not silently turn the effect off.
+    bloom: Option<Bloom>,
     /// The per-instance buffer, created with the context.
     ///
     /// `None` only when the driver refused the buffer, which is the same class of
@@ -115,11 +177,17 @@ impl RenderContext3D {
             state,
             drawable_size: (1, 1),
             light: DirectionalLight::sun(),
+            fog: Fog::default(),
+            frustum_culling: culling_allowed(),
+            frame_culled_draws: 0,
+            frame_culled_instances: 0,
             meshes: HandleRegistry::new(),
+            mesh_sources: std::cell::RefCell::new(std::collections::HashMap::new()),
             shaders: HandleRegistry::new(),
             textures: HandleRegistry::new(),
-            render_scale: None,
+            render_scale: render_scale_from_env(),
             upscaler: None,
+            bloom: None,
             // `RenderContext3D::new` is infallible by contract, so a refused buffer
             // degrades to "draw one at a time" (below) rather than turning every caller
             // into a `Result`. The fallback draws the correct picture, only slower.
@@ -165,6 +233,100 @@ impl RenderContext3D {
         self.light
     }
 
+    /// Replaces the distance fog applied by every built-in shader.
+    ///
+    /// Sanitised here, like [`Self::set_light`]: a caller cannot produce a `NaN` colour or
+    /// a linear range that divides by zero. Fog is off until this is called; a scene that
+    /// never sets it renders exactly as it did before fog existed.
+    ///
+    /// The uniforms are `u_fog_color`, `u_fog_start`, `u_fog_end`, `u_fog_density` and
+    /// `u_fog_enabled`. A custom shader may declare any subset; an unknown uniform is
+    /// skipped.
+    pub fn set_fog(&mut self, fog: Fog) {
+        self.fog = fog.sanitised();
+    }
+
+    /// The current fog, as the shader sees it (already sanitised).
+    pub fn fog(&self) -> Fog {
+        self.fog
+    }
+
+    /// Enables or disables the bloom (glow/blur) post-process.
+    ///
+    /// `None` is the default and keeps the pre-bloom path. `Some(Bloom::new())` turns on
+    /// a half-resolution bright-pass + two-pass blur; the composite pass also performs
+    /// the upscale, so bloom and [`Self::set_render_scale`] compose without an extra
+    /// fullscreen pass.
+    ///
+    /// The target is rebuilt on the next [`Self::begin_frame`]; a driver that refuses
+    /// the framebuffer degrades to no post-processing rather than a black screen.
+    pub fn set_bloom(&mut self, bloom: Option<Bloom>) {
+        let bloom = bloom.map(Bloom::sanitised);
+        if bloom == self.bloom {
+            return;
+        }
+        self.bloom = bloom;
+        // The settings are baked into the pass's uniforms, so a change means a rebuilt
+        // target; `resize` does that on the next frame with the real drawable size.
+        self.destroy_upscaler();
+    }
+
+    /// The bloom settings in force, or `None` when the effect is off.
+    pub fn bloom(&self) -> Option<Bloom> {
+        self.bloom
+    }
+
+    /// Enables or disables CPU frustum culling.
+    ///
+    /// On by default. Turning it off submits every live mesh, which is useful for an
+    /// A/B measurement and for seeing what the driver would have clipped.
+    pub fn set_frustum_culling(&mut self, enabled: bool) {
+        self.frustum_culling = enabled;
+    }
+
+    /// Whether CPU frustum culling is enabled.
+    pub fn frustum_culling(&self) -> bool {
+        self.frustum_culling
+    }
+
+    /// Meshes discarded by the frustum since the start of the current frame.
+    ///
+    /// A discarded mesh is a draw call the GPU never saw; this is the number the profiler
+    /// and the hardware gate report. It resets in [`RenderContext3D::begin_frame`].
+    pub fn frame_culled_draws(&self) -> u32 {
+        self.frame_culled_draws
+    }
+
+    /// Instances discarded by the frustum since the start of the current frame.
+    pub fn frame_culled_instances(&self) -> u32 {
+        self.frame_culled_instances
+    }
+
+    /// The frustum for `camera`, or `None` when culling must not run.
+    ///
+    /// A camera that cannot produce a view-projection is an error, exactly as it is in
+    /// [`Self::bind_and_upload`]: silently drawing with a stale matrix is how a frame ends
+    /// up subtly wrong on a console.
+    fn culling_frustum(&self, camera: &Camera3D) -> Result3D<Option<Frustum>> {
+        if !self.frustum_culling {
+            return Ok(None);
+        }
+        let resolved = camera.with_drawable_size(self.drawable_size.0, self.drawable_size.1);
+        let view_proj = resolved
+            .view_projection()
+            .map_err(|reason| Error3D::InvalidArgument(reason.to_owned()))?;
+        Ok(Frustum::from_view_projection(&view_proj))
+    }
+
+    /// Whether `mesh` transformed by `model` is entirely outside `frustum`.
+    fn is_culled(&self, mesh: &Mesh, model: &Mat4, frustum: Option<&Frustum>) -> bool {
+        let Some(frustum) = frustum else {
+            return false;
+        };
+        let bounds: BoundingSphere = mesh.bounds().transformed(model);
+        !frustum.intersects_sphere(&bounds)
+    }
+
     /// Applies the state, sets the viewport and clears colour and depth.
     ///
     /// Every frame starts here. Depth is cleared every frame because a 3D scene that
@@ -184,6 +346,8 @@ impl RenderContext3D {
 
         #[cfg(feature = "profiling")]
         self.counters.reset();
+        self.frame_culled_draws = 0;
+        self.frame_culled_instances = 0;
     }
 
     /// Snapshot of the draw counters recorded since [`RenderContext3D::begin_frame`].
@@ -225,6 +389,11 @@ impl RenderContext3D {
         let height = height.max(1);
 
         let Some(scale) = self.render_scale else {
+            if self.bloom.is_some() {
+                // Bloom needs a colour texture to read, even at full resolution. Fall
+                // through with a scale of 1.0 instead of the early return below.
+                return self.resize_post_process(width, height, crate::render3d::MAX_SCALE);
+            }
             self.destroy_upscaler();
             // SAFETY: `viewport` and `bind_framebuffer` are core GLES 2.0, context current.
             unsafe {
@@ -236,17 +405,23 @@ impl RenderContext3D {
             return;
         };
 
-        let stale = self
-            .upscaler
-            .as_ref()
-            .is_none_or(|upscaler| upscaler.target_size() != (width, height));
+        self.resize_post_process(width, height, scale);
+    }
+
+    /// Builds the post-process target for `scale` and binds it, or falls back to the
+    /// window framebuffer when the driver refuses it.
+    fn resize_post_process(&mut self, width: u32, height: u32, scale: f32) {
+        let stale = self.upscaler.as_ref().is_none_or(|upscaler| {
+            upscaler.target_size() != (width, height) || upscaler.bloom() != self.bloom
+        });
         if stale {
             self.destroy_upscaler();
-            match Upscaler::new(self.gl.glow(), width, height, scale) {
+            match Upscaler::new_with_bloom(self.gl.glow(), width, height, scale, self.bloom) {
                 Ok(upscaler) => {
                     log::info!(
-                        "rendering at {:?} and upscaling to {width}x{height} (scale {scale})",
-                        upscaler.render_size()
+                        "rendering at {:?} and presenting at {width}x{height} (scale {scale}, bloom: {})",
+                        upscaler.render_size(),
+                        if self.bloom.is_some() { "on" } else { "off" }
                     );
                     self.upscaler = Some(upscaler);
                 }
@@ -255,9 +430,10 @@ impl RenderContext3D {
                     // refused framebuffer must not turn into a black screen.
                     log::warn!(
                         "could not create the {scale} render target ({error}); \
-                         rendering at full resolution"
+                         rendering at full resolution without post-processing"
                     );
                     self.render_scale = None;
+                    self.bloom = None;
                     // SAFETY: as above.
                     unsafe {
                         let gl = self.gl.glow();
@@ -506,9 +682,110 @@ impl RenderContext3D {
     }
 
     /// Loads an OBJ file and uploads it.
+    ///
+    /// The path is remembered, which is what makes [`Self::reload_mesh`] possible.
     pub fn load_obj_mesh(&mut self, path: &std::path::Path) -> Result3D<MeshHandle> {
         let (vertices, indices) = crate::mesh::load_obj(path)?;
-        self.create_mesh(&vertices, &indices)
+        let handle = self.create_mesh(&vertices, &indices)?;
+        self.mesh_sources
+            .borrow_mut()
+            .insert(handle, path.to_path_buf());
+        Ok(handle)
+    }
+
+    /// Loads a `.gltf`/`.glb` and uploads one mesh per primitive.
+    ///
+    /// Each entry is the uploaded mesh and the material the primitive named, so a caller can
+    /// draw a model's pieces with their own colours. The full model (with its node transforms
+    /// already baked into the vertices) is returned alongside, which is what a caller wants
+    /// for bounds, a summary line or a collision shape.
+    ///
+    /// glTF meshes are **not** registered for [`Self::reload_mesh`]: hot reload rebuilds a
+    /// mesh from one file, and a glTF file holds several primitives that would each need to
+    /// find their own index again. OBJ keeps that path until it is worth the bookkeeping.
+    ///
+    /// # Errors
+    ///
+    /// [`Error3D::Asset`] when the file cannot be parsed, or [`Error3D::GlObject`] when a
+    /// primitive cannot be uploaded.
+    pub fn load_gltf_meshes(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result3D<crate::mesh::GltfLoaded> {
+        let model = crate::mesh::load_gltf(path)?;
+        let mut primitives = Vec::with_capacity(model.primitives.len());
+        for primitive in &model.primitives {
+            let handle = self.create_mesh(&primitive.vertices, &primitive.indices)?;
+            primitives.push((handle, primitive.material.clone()));
+        }
+        Ok(crate::mesh::GltfLoaded { model, primitives })
+    }
+
+    /// Loads an OBJ and uploads one mesh per object/material group.
+    ///
+    /// A file with several `usemtl` blocks is split by `tobj` into several models; this
+    /// keeps those pieces separate so a caller can draw each with its own diffuse colour
+    /// or `map_Kd` texture. [`Self::load_obj_mesh`] remains the one-mesh API and is
+    /// unchanged.
+    ///
+    /// The handles are **not** registered for [`Self::reload_mesh`]: a reload of one piece
+    /// would need the file's group index, and replacing it with the merged mesh would be
+    /// worse than no reload.
+    ///
+    /// # Errors
+    ///
+    /// [`Error3D::Asset`] when the file cannot be parsed, or [`Error3D::GlObject`] when a
+    /// primitive cannot be uploaded.
+    pub fn load_obj_meshes(&mut self, path: &std::path::Path) -> Result3D<crate::mesh::ObjLoaded> {
+        let primitives = crate::mesh::load_obj_primitives(path)?;
+        let mut uploaded = Vec::with_capacity(primitives.len());
+        for primitive in &primitives {
+            let handle = self.create_mesh(&primitive.vertices, &primitive.indices)?;
+            uploaded.push((handle, primitive.material.clone()));
+        }
+        Ok(crate::mesh::ObjLoaded {
+            primitives: uploaded,
+        })
+    }
+
+    /// The OBJ file `handle` was loaded from, or `None` for a generated mesh.
+    pub fn mesh_source(&self, handle: MeshHandle) -> Option<std::path::PathBuf> {
+        self.mesh_sources.borrow().get(&handle).cloned()
+    }
+
+    /// Rebuilds `handle` from the OBJ file it was loaded from, keeping the handle.
+    ///
+    /// The new geometry is parsed and uploaded **before** the old mesh is released, so a
+    /// half-written file leaves the previous mesh on screen.
+    ///
+    /// # Errors
+    ///
+    /// [`Error3D::Asset`] when the file cannot be read or parsed,
+    /// [`Error3D::InvalidArgument`] for a generated
+    /// mesh, and [`Error3D::GlObject`] for an unknown handle.
+    pub fn reload_mesh(&mut self, handle: MeshHandle) -> Result3D<()> {
+        let Some(path) = self.mesh_source(handle) else {
+            return Err(Error3D::Asset(
+                "mesh was not loaded from a file, so it cannot be reloaded".to_owned(),
+            ));
+        };
+
+        let (vertices, indices) = crate::mesh::load_obj(&path)?;
+        let replacement = Mesh::from_vertices_indices(self.gl.glow(), &vertices, &indices)?;
+
+        let Some(previous) = self.meshes.replace(handle, replacement) else {
+            return Err(Error3D::GlObject(format!(
+                "mesh handle {handle} is not live"
+            )));
+        };
+
+        match std::rc::Rc::try_unwrap(previous) {
+            Ok(previous) => previous.destroy(self.gl.glow()),
+            Err(_) => log::warn!(
+                "mesh {handle} is still referenced elsewhere; the previous GL objects leaked"
+            ),
+        }
+        Ok(())
     }
 
     /// Releases a mesh. Returns `false` for `0` or an already-destroyed handle.
@@ -529,6 +806,7 @@ impl RenderContext3D {
                 log::warn!("mesh {handle} is still referenced elsewhere; GL objects leaked");
             }
         }
+        self.mesh_sources.borrow_mut().remove(&handle);
 
         true
     }
@@ -577,6 +855,77 @@ impl RenderContext3D {
         Ok(self.shaders.insert(program))
     }
 
+    /// Recompiles a shader in place from new sources on disk, keeping the handle.
+    ///
+    /// This is the reload primitive. It compiles the **new** program first and only
+    /// then swaps it into the registry, so a shader with a syntax error leaves the
+    /// previous program alive and the frame continues — which is the difference between
+    /// a hot reload and a crash.
+    ///
+    /// Uniform values recorded by the old program (when capture is on) are replayed into
+    /// the new one; see [`crate::shader::Program::set_capture`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error3D::Asset`] when a file cannot be read, [`Error3D::Shader`] with the
+    /// driver's complete log when compilation or linking fails, and [`Error3D::GlObject`]
+    /// for an unknown handle. On every error path the previous program is untouched.
+    pub fn reload_shader_sources(
+        &mut self,
+        handle: ShaderHandle,
+        vertex_path: &std::path::Path,
+        fragment_path: &std::path::Path,
+    ) -> Result3D<()> {
+        let Some(previous) = self.shaders.get(handle) else {
+            return Err(Error3D::GlObject(format!(
+                "shader handle {handle} is not live"
+            )));
+        };
+
+        let vertex = std::fs::read_to_string(vertex_path).map_err(|err| {
+            Error3D::Asset(format!(
+                "failed to read vertex shader '{}': {err}",
+                vertex_path.display()
+            ))
+        })?;
+        let fragment = std::fs::read_to_string(fragment_path).map_err(|err| {
+            Error3D::Asset(format!(
+                "failed to read fragment shader '{}': {err}",
+                fragment_path.display()
+            ))
+        })?;
+
+        // Compile before touching the registry: `?` here leaves the old program in use.
+        let program = Program::from_source(self.gl.glow(), &vertex, &fragment)?;
+        program.inherit_retained(&previous);
+        program.bind(self.gl.glow());
+        let applied = program.apply_retained(self.gl.glow());
+        if applied > 0 {
+            log::debug!("shader {handle}: {applied} uniform(s) re-applied after the reload");
+        }
+
+        // Release our clone before swapping, otherwise the registry's reference is the
+        // second one and `try_unwrap` below can never succeed.
+        drop(previous);
+
+        let Some(previous) = self.shaders.replace(handle, program) else {
+            return Err(Error3D::GlObject(format!(
+                "shader handle {handle} disappeared during the reload"
+            )));
+        };
+
+        // The old GL program has to be deleted explicitly; dropping the Rust value would
+        // leak the driver object. A clone held by a draw call that outlived the frame is
+        // the only case where that is impossible, and it is worth a warning.
+        match std::rc::Rc::try_unwrap(previous) {
+            Ok(previous) => previous.destroy(self.gl.glow()),
+            Err(_) => log::warn!(
+                "shader {handle} is still referenced elsewhere; the previous GL program leaked"
+            ),
+        }
+        Ok(())
+    }
+
     /// Compiles a vertex/fragment pair read from disk.
     ///
     /// R10: a user shader is a file, never a string embedded in the caller's binary.
@@ -599,6 +948,10 @@ impl RenderContext3D {
         })?;
 
         let program = Program::from_source(self.gl.glow(), &vertex, &fragment)?;
+        // A shader that came from a file is a shader somebody edits, so it is also the
+        // one hot reload replays uniforms into. Capture is off for the built-ins, which
+        // never reload and sit on the per-draw path (ADR-048).
+        program.set_capture(true);
         Ok(self.shaders.insert(program))
     }
 
@@ -623,6 +976,36 @@ impl RenderContext3D {
     /// Number of live shader programs.
     pub fn shader_count(&self) -> usize {
         self.shaders.len()
+    }
+
+    /// Turns uniform recording on or off for one shader.
+    ///
+    /// Shaders loaded with [`Self::load_shader`] record by default, because they are the
+    /// ones a reload has to replay constants into. Turning it off saves a hash write per
+    /// uniform per draw on a program that will never be reloaded. Returns `false` for an
+    /// unknown handle.
+    pub fn set_shader_capture(&mut self, handle: ShaderHandle, on: bool) -> bool {
+        match self.shaders.get(handle) {
+            Some(program) => {
+                program.set_capture(on);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `handle` records its uniforms, or `None` for an unknown handle.
+    pub fn shader_captures_uniforms(&self, handle: ShaderHandle) -> Option<bool> {
+        self.shaders
+            .get(handle)
+            .map(|program| program.capture_enabled())
+    }
+
+    /// How many uniform values `handle` has recorded, or `None` for an unknown handle.
+    pub fn shader_retained_uniforms(&self, handle: ShaderHandle) -> Option<usize> {
+        self.shaders
+            .get(handle)
+            .map(|program| program.retained_count())
     }
 
     // ---- textures --------------------------------------------------------
@@ -658,9 +1041,9 @@ impl RenderContext3D {
 
     /// [`RenderContext3D::create_texture_from_rgba`] **sem** mipmap.
     ///
-    /// Existe para atlas de sprites, e só para eles: num atlas cada célula é
-    /// vizinha de outra, e o filtro trilinear de um nível reduzido puxa o texel da
-    /// célula ao lado. Acréscimo deste recorte — ver
+    /// Acréscimo **deste recorte**, não da engine de origem (continua ausente na
+    /// `v0.5.4`): existe para atlas de sprites, onde o filtro trilinear de um
+    /// nível reduzido puxa o texel da célula vizinha. Ver
     /// [`Texture3D::from_rgba8_no_mipmap`].
     pub fn create_texture_from_rgba_no_mipmap(
         &mut self,
@@ -834,6 +1217,25 @@ impl RenderContext3D {
         program.set_f32(gl, "u_specular_strength", light.specular);
         program.set_f32(gl, "u_shininess", light.shininess);
         program.set_vec3(gl, "u_camera_position", resolved.position);
+
+        // Fog is uploaded for every built-in, including when disabled: the shader's
+        // first branch multiplies by zero, which is cheaper than a shader variant. The
+        // colour is a `vec3`, so it goes through `set_vec3` for the same reason the light
+        // colour does.
+        let fog = self.fog;
+        program.set_vec3(
+            gl,
+            "u_fog_color",
+            Vec3::new(fog.color.r, fog.color.g, fog.color.b),
+        );
+        program.set_f32(gl, "u_fog_start", fog.start);
+        program.set_f32(gl, "u_fog_end", fog.end);
+        program.set_f32(gl, "u_fog_density", fog.density);
+        program.set_f32(
+            gl,
+            "u_fog_enabled",
+            if fog.is_enabled() { 1.0 } else { 0.0 },
+        );
     }
 
     /// Draws `mesh` with `shader` at `model`, seen through `camera`.
@@ -861,6 +1263,12 @@ impl RenderContext3D {
         let Some(program) = self.shaders.get(shader) else {
             return Ok(false);
         };
+
+        let frustum = self.culling_frustum(camera)?;
+        if self.is_culled(&mesh, &model.matrix(), frustum.as_ref()) {
+            self.frame_culled_draws = self.frame_culled_draws.saturating_add(1);
+            return Ok(true);
+        }
 
         self.bind_and_upload(&program, model, camera)?;
 
@@ -898,10 +1306,77 @@ impl RenderContext3D {
             return Ok(false);
         };
 
+        let frustum = self.culling_frustum(camera)?;
+        if self.is_culled(&mesh, &model.matrix(), frustum.as_ref()) {
+            self.frame_culled_draws = self.frame_culled_draws.saturating_add(1);
+            return Ok(true);
+        }
+
         self.bind_and_upload(&program, model, camera)?;
         program.set_color(self.gl.glow(), "u_color", colour.clamped());
 
         mesh.draw(self.gl.glow(), &program);
+
+        #[cfg(feature = "profiling")]
+        self.counters.record_mesh(
+            u64::from(mesh.vertex_count()),
+            u64::from(mesh.vertex_count()) * std::mem::size_of::<Vertex>() as u64,
+        );
+
+        Ok(true)
+    }
+
+    /// Draws `mesh` with a full surface description (colour, emissive, metalness, roughness).
+    ///
+    /// This is the call a scene or a glTF import wants: it is
+    /// [`Self::draw_mesh_colored`] plus the two uniforms that make a metal look like metal and
+    /// an emissive surface look lit. Shaders that do not declare the extra uniforms skip them
+    /// (a missing uniform is cached as `None`), so passing a `Flat` shader here is harmless and
+    /// draws the plain colour.
+    pub fn draw_mesh_material(
+        &mut self,
+        mesh: MeshHandle,
+        shader: ShaderHandle,
+        model: &Transform3D,
+        camera: &Camera3D,
+        material: &Material,
+    ) -> Result3D<bool> {
+        let Some(mesh) = self.meshes.get(mesh) else {
+            return Ok(false);
+        };
+        let Some(program) = self.shaders.get(shader) else {
+            return Ok(false);
+        };
+
+        let frustum = self.culling_frustum(camera)?;
+        if self.is_culled(&mesh, &model.matrix(), frustum.as_ref()) {
+            self.frame_culled_draws = self.frame_culled_draws.saturating_add(1);
+            return Ok(true);
+        }
+
+        self.bind_and_upload(&program, model, camera)?;
+
+        let gl = self.gl.glow();
+        program.set_color(gl, "u_color", material.base_color.clamped());
+        program.set_color(gl, "u_tint", Color3D::WHITE);
+        // `u_emissive` is a `vec3`: uploading it with `glUniform4f` is legal GLSL but some
+        // drivers answer `GL_INVALID_OPERATION`, which shows up as a frame that fails to
+        // draw with no clue why (measured on radeonsi with the GLES 3.2 path).
+        let emissive = material.emissive.clamped();
+        program.set_vec3(
+            gl,
+            "u_emissive",
+            Vec3::new(emissive.r, emissive.g, emissive.b),
+        );
+        program.set_f32(gl, "u_metallic", material.metallic.clamp(0.0, 1.0));
+        // The material's roughness wins over the light's global exponent when it set one;
+        // the light stays the fallback so a scene that never mentions materials keeps the
+        // look it had.
+        if (material.roughness - Material::ROUGHNESS_FROM_SHININESS).abs() > f32::EPSILON {
+            program.set_f32(gl, "u_shininess", material.resolved_shininess());
+        }
+
+        mesh.draw(gl, &program);
 
         #[cfg(feature = "profiling")]
         self.counters.record_mesh(
@@ -942,6 +1417,12 @@ impl RenderContext3D {
             return Ok(false);
         };
 
+        let frustum = self.culling_frustum(camera)?;
+        if self.is_culled(&mesh, &model.matrix(), frustum.as_ref()) {
+            self.frame_culled_draws = self.frame_culled_draws.saturating_add(1);
+            return Ok(true);
+        }
+
         self.bind_and_upload(&program, model, camera)?;
 
         let gl = self.gl.glow();
@@ -967,9 +1448,9 @@ impl RenderContext3D {
     /// source — that is what makes an A/B of the two arms a fair comparison.
     ///
     /// Returns the number of backend draw calls issued: **1** when instancing is
-    /// available, **`instances.len()`** on a driver without it, **0** for an empty
-    /// slice. A caller that wants a specific draw-call count can assert on this instead
-    /// of inferring it from the frame rate.
+    /// available, **the number of visible instances** on a driver without it, **0** for an
+    /// empty or fully culled slice. A caller that wants a specific draw-call count can
+    /// assert on this instead of inferring it from the frame rate.
     ///
     /// The fallback is not an error state. It draws the same picture through the
     /// ordinary path, which is what keeps a game running on a driver that lacks the
@@ -989,8 +1470,8 @@ impl RenderContext3D {
     /// [`RenderContext3D::draw_instanced`] amostrando `texture` nos UVs da malha.
     ///
     /// `shader` tem de ser [`BuiltinShader::TexturedInstanced`] — acréscimo **deste
-    /// recorte**, não da engine de origem. `tint` multiplica a amostra, igual ao
-    /// [`RenderContext3D::draw_mesh_textured`].
+    /// recorte**, não da engine de origem (continua ausente na `v0.5.4`). `tint`
+    /// multiplica a amostra, igual ao [`RenderContext3D::draw_mesh_textured`].
     ///
     /// Todas as instâncias compartilham os UVs da malha. É o ponto inteiro: um
     /// quadrilátero cujos UVs cobrem **uma célula** de um atlas pode ser carimbado
@@ -1012,8 +1493,8 @@ impl RenderContext3D {
     ///
     /// Exatamente um entre `colour` e `texture` é preenchido pelos invólucros
     /// públicos; a ramificação é pelo **uniforme do shader**, não por uma flag de
-    /// modo, para que ninguém escolha um programa texturizado e veja a cor vencer em
-    /// silêncio.
+    /// modo, para que ninguém escolha um programa texturizado e veja a cor vencer
+    /// em silêncio.
     fn draw_instanced_inner(
         &mut self,
         mesh: MeshHandle,
@@ -1052,6 +1533,31 @@ impl RenderContext3D {
             .get(mesh)
             .expect("checked immediately above")
             .clone();
+
+        // Cull per instance before the buffer upload: a crowd where half is behind the
+        // camera should upload half the matrices, not all of them. `Cow` keeps the
+        // zero-copy path when culling is disabled or the frustum is unavailable.
+        let frustum = self.culling_frustum(camera)?;
+        let visible: std::borrow::Cow<'_, [Mat4]> = match frustum.as_ref() {
+            Some(frustum) => std::borrow::Cow::Owned(
+                instances
+                    .iter()
+                    .copied()
+                    .filter(|model| !self.is_culled(&geometry, model, Some(frustum)))
+                    .collect(),
+            ),
+            None => std::borrow::Cow::Borrowed(instances),
+        };
+        let culled = instances.len() - visible.len();
+        if culled > 0 {
+            self.frame_culled_instances = self
+                .frame_culled_instances
+                .saturating_add(u32::try_from(culled).unwrap_or(u32::MAX));
+        }
+        if visible.is_empty() {
+            self.last_instanced_draw_calls = 0;
+            return Ok(0);
+        }
 
         if !program.is_instanced() {
             // A `Phong`/`Flat` program has no instance attributes, so the single-call
@@ -1095,7 +1601,7 @@ impl RenderContext3D {
             let mut instanced = self.instanced.take().expect("checked above");
             // SAFETY: the program is bound and the uniforms uploaded; the mesh and the
             // instance buffer belong to this context.
-            let calls = unsafe { instanced.draw(gl, &geometry, instances) };
+            let calls = unsafe { instanced.draw(gl, &geometry, visible.as_ref()) };
             self.instanced = Some(instanced);
             self.last_instanced_draw_calls = calls;
 
@@ -1105,7 +1611,7 @@ impl RenderContext3D {
             self.counters.record_mesh_instanced(
                 u64::from(geometry.vertex_count()),
                 u64::from(geometry.vertex_count()) * std::mem::size_of::<Vertex>() as u64,
-                u64::from(instances.len() as u32),
+                u64::from(visible.len() as u32),
             );
 
             let _ = backend;
@@ -1131,7 +1637,7 @@ impl RenderContext3D {
             }
         }
 
-        for model in instances {
+        for model in visible.iter() {
             self.bind_and_upload_matrix(&program, model, camera)?;
             if let Some(colour) = colour {
                 program.set_color(gl, "u_color", colour.clamped());
@@ -1153,16 +1659,16 @@ impl RenderContext3D {
         }
 
         #[cfg(feature = "profiling")]
-        self.counters.record_draw_calls(instances.len() as u32);
+        self.counters.record_draw_calls(visible.len() as u32);
         #[cfg(feature = "profiling")]
         self.counters.record_mesh_instanced(
             u64::from(geometry.vertex_count()),
             u64::from(geometry.vertex_count()) * std::mem::size_of::<Vertex>() as u64,
-            u64::from(instances.len() as u32),
+            u64::from(visible.len() as u32),
         );
 
-        self.last_instanced_draw_calls = instances.len() as u32;
-        Ok(instances.len() as u32)
+        self.last_instanced_draw_calls = visible.len() as u32;
+        Ok(visible.len() as u32)
     }
 
     /// Recria o buffer de instâncias depois de [`RenderContext3D::release_all`].
@@ -1225,6 +1731,21 @@ mod tests {
         assert!(state.depth_test);
         assert!(state.cull_face);
         assert!(!state.blend);
+    }
+
+    #[test]
+    fn the_render_scale_variable_accepts_only_a_real_reduction() {
+        // 1.0 means "no scaling", so it is `None` and the renderer keeps the direct
+        // path; anything unparseable must not blank the frame either.
+        assert_eq!(parse_render_scale("0.75"), Some(0.75));
+        assert_eq!(parse_render_scale(" 0.5 "), Some(0.5));
+        assert_eq!(parse_render_scale("1.0"), None);
+        assert_eq!(parse_render_scale("2"), None);
+        assert_eq!(parse_render_scale("0"), None);
+        assert_eq!(parse_render_scale("-0.5"), None);
+        assert_eq!(parse_render_scale("nan"), None);
+        assert_eq!(parse_render_scale("half"), None);
+        assert_eq!(parse_render_scale(""), None);
     }
 
     #[test]

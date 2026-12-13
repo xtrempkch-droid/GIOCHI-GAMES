@@ -46,6 +46,7 @@ use giochi_engine_3d::RenderContext3D;
 use giochi_neon_drift_core::carro::Entrada;
 use giochi_neon_drift_core::corrida::{Corrida, Evento, Fase};
 use giochi_neon_drift_core::dificuldade::Dificuldade;
+use giochi_neon_drift_core::i18n::Idioma;
 use giochi_neon_drift_core::relogio::{ALVO_FPS, MAX_FPS, TIQUE};
 use giochi_neon_drift_core::{hud, Relogio};
 use perfil::Perfil;
@@ -106,6 +107,16 @@ struct Opcoes {
     lan_procurar: bool,
     /// Porta do host LAN (padrão: `giochi_net::PORTA_PADRAO`).
     lan_porta: Option<u16>,
+    /// Idioma da interface (`--idioma pt|en`). `None` deixa `GIOCHI_IDIOMA`
+    /// decidir, e o padrão do jogo decide no fim.
+    idioma: Option<String>,
+    /// Imprime o orçamento de malhas de GPU e sai (`--orcamento`).
+    ///
+    /// Existe porque o número que decide se um modelo cabe no Mali-G31 é o que
+    /// a GPU **subiu**, não o que o `.obj` declara: o loader triangula quads e
+    /// duplica vértice por normal. Sem uma porta de medição, "o modelo é
+    /// pequeno" volta a ser fé (A4 do upgrade).
+    orcamento: bool,
     ajuda: bool,
     versao: bool,
 }
@@ -143,6 +154,8 @@ impl Default for Opcoes {
             lan_entrar: None,
             lan_procurar: false,
             lan_porta: None,
+            idioma: None,
+            orcamento: false,
             ajuda: false,
             versao: false,
         }
@@ -315,6 +328,14 @@ fn opcoes(argv: Vec<String>) -> Result<Opcoes, String> {
                 }
                 o.lan_porta = Some(porta);
                 i += 2;
+            }
+            "--idioma" => {
+                o.idioma = Some(argv.get(i + 1).ok_or("--idioma sem código")?.clone());
+                i += 2;
+            }
+            "--orcamento" => {
+                o.orcamento = true;
+                i += 1;
             }
             "--json" => {
                 o.json = true;
@@ -515,6 +536,8 @@ Uso:
   giochi-neon-drift --lan-entrar 192.168.0.9 entra num host (porta padrão 47721)
   giochi-neon-drift --lan-procurar           descobre um lobby por mDNS e entra
   giochi-neon-drift --lan-porta 47721        porta do host (controle = porta+1)
+  giochi-neon-drift --idioma en             interface em inglês (padrão: pt)
+  giochi-neon-drift --orcamento             orçamento de malhas de GPU (e sai)
   giochi-neon-drift --json                  saída de máquina (stdout é só o JSON)
   giochi-neon-drift --versao
 
@@ -526,7 +549,8 @@ Menu do titulo: direcional cima/baixo escolhe a linha, esq/dir muda o valor, A a
   MAPA, DIFICULDADE, QUALIDADE (escala de render), PERFIL, LAN, JOGAR.
 Teclado: WASD/setas, ESPACO freio de mao, SHIFT nitro, ENTER jogar, ESC sair;
   H hospeda a LAN, J entra, F3 escala, F1 overlay, -/= mudam o valor do menu.
-GIOCHI_GL_VERSION=2 solicita GLES 2.0; o padrão pede 3.0 com queda para 2.0."
+GIOCHI_GL_VERSION=2 solicita GLES 2.0; o padrão pede 3.0 com queda para 2.0.
+GIOCHI_IDIOMA=en escolhe a língua; `--idioma` vence o ambiente."
     );
 }
 
@@ -856,14 +880,15 @@ fn montar_menu(
     corrida: &Corrida,
     rede: &Rede,
 ) -> (Vec<(String, bool)>, String) {
+    let idioma = menu.idioma();
     // `resumo_curto`: o `resumo` completo tem 58 caracteres e não cabe no
     // painel de 640×480 (ele sai pelas duas bordas, porque o texto é centrado).
     // O completo continua no overlay F1, que é onde o diagnóstico mora.
     let resumo = rede.resumo_curto();
     let ctx = menu::Contexto {
         mapa: corrida.mapa.nome,
-        dificuldade: corrida.dificuldade.nome(),
-        dificuldade_dica: corrida.dificuldade.descricao(),
+        dificuldade: corrida.dificuldade.nome(idioma),
+        dificuldade_dica: corrida.dificuldade.descricao(idioma),
         rede: &resumo,
     };
     let dica = menu.dica(&ctx, rede.ativo());
@@ -900,7 +925,7 @@ fn trocar_mapa(
     // 50 desenhos por quadro antes da troca, 30 depois, porque `desenhar_carros`
     // e `desenhar_particulas` desistem sem instancing.
     render.rebuild_instancing();
-    *cena = Cena3D::nova(render, &corrida.pista, rotacao, mapa.cenario)?;
+    *cena = Cena3D::nova(render, &corrida.pista, rotacao, mapa.cenario)?.com_idioma(cena.idioma());
     cena.so(o.so.clone());
     if !o.json {
         eprintln!(
@@ -971,7 +996,11 @@ fn aplicar_pedido(
                 if nova != corrida.dificuldade {
                     corrida.definir_dificuldade(nova);
                     if !o.json {
-                        eprintln!("neon-drift: dificuldade {} ({})", nova.nome(), nova.descricao());
+                        eprintln!(
+                            "neon-drift: dificuldade {} ({})",
+                            nova.nome(menu.idioma()),
+                            nova.descricao(menu.idioma())
+                        );
                     }
                 }
             }
@@ -1082,11 +1111,21 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
     // A escala vive no `menu`: é ele que desenha `QUALIDADE [ 0.75 ]` na tela e
     // é ele que o direcional ajusta. Duas cópias do mesmo número divergiriam no
     // primeiro caminho que esquecesse de sincronizar.
+    // Idioma da interface: `--idioma` vence `GIOCHI_IDIOMA`, que vence o
+    // padrão. Um código inválido na **linha de comando** é erro, porque quem o
+    // digitou está ali para ver a mensagem; no ambiente é aviso e padrão, porque
+    // num handheld não há terminal para reler.
+    let idioma = match &o.idioma {
+        Some(codigo) => Idioma::de_codigo(codigo)
+            .ok_or_else(|| format!("--idioma '{codigo}' não existe (use: pt, en)"))?,
+        None => Idioma::do_ambiente(),
+    };
     let mut menu = menu::Menu::com_escala(if o.escala < 0.999 {
         Some(o.escala.clamp(0.25, 1.0))
     } else {
         None
     });
+    menu.definir_idioma(idioma);
     if let Some(escala) = menu.escala() {
         render.set_render_scale(Some(escala));
         let (rw, rh) = render.render_size();
@@ -1126,8 +1165,8 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
     let mut corrida = Corrida::com_mapa_e_dificuldade(mapa, dificuldade);
     eprintln!(
         "neon-drift: dificuldade {} ({}) — jogador {:.0}%, adversários {:.0}%",
-        dificuldade.nome(),
-        dificuldade.descricao(),
+        dificuldade.nome(idioma),
+        dificuldade.descricao(idioma),
         dificuldade.fator_jogador() * 100.0,
         dificuldade.fator_ia() * 100.0
     );
@@ -1163,8 +1202,40 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
         }
     }
 
-    let mut cena = Cena3D::nova(&mut render, &corrida.pista, rotacao, corrida.mapa.cenario)?;
+    let mut cena = Cena3D::nova(&mut render, &corrida.pista, rotacao, corrida.mapa.cenario)?
+        .com_idioma(idioma);
     cena.so(o.so.clone());
+
+    // Medição de memória de GPU: é o número do A4 do upgrade, e é o mesmo
+    // caminho do `mesh_vertex_count` que o log de carga já usa. Sai antes do
+    // laço porque não há quadro a desenhar — e **destrói** antes de sair, para a
+    // porta de diagnóstico não esconder um vazamento.
+    let orcamento_gpu = cena.orcamento(&render);
+    if o.orcamento {
+        println!(
+            "{:<16} {:>9} {:>9} {:>10}",
+            "malha", "vértices", "índices", "bytes"
+        );
+        for linha in &orcamento_gpu.linhas {
+            println!(
+                "{:<16} {:>9} {:>9} {:>10}",
+                linha.nome,
+                linha.vertices,
+                linha.indices,
+                linha.bytes()
+            );
+        }
+        println!(
+            "{:<16} {:>9} {:>9} {:>10}  ({} KiB)",
+            "TOTAL",
+            orcamento_gpu.vertices,
+            orcamento_gpu.indices,
+            orcamento_gpu.bytes,
+            orcamento_gpu.kb()
+        );
+        cena.destruir(&mut render);
+        return Ok(0);
+    }
     let mut indice_mapa = giochi_neon_drift_core::mapa::TODOS
         .iter()
         .position(|m| std::ptr::eq(*m, mapa))
@@ -1346,6 +1417,18 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
     let mut ultimo = Instant::now();
     // Soma do tempo de CPU por quadro, sem o swap (diagnóstico de `--json`).
     let mut ms_cpu = 0.0f64;
+    // Tempo de **simulação** por quadro, separado de `ms_cpu`.
+    //
+    // Existe porque a sonda do `GIOCHI-SYSTEM` (issue #20) mediu no R35S que
+    // `draw + swap` é **constante** em 16,7 ms — e este jogo mede 31,5 ms de
+    // quadro com 12,4 ms de desenho. A diferença não estava em nenhum dos dois
+    // contadores: `ms_cpu` cobre só `begin_frame`+`desenhar`, e os passos fixos
+    // ficavam de fora. Sem este número, "o jogo é limitado por draw call" era
+    // uma atribuição sem prova — o erro que o §9 do AGENTS.md chama de opinião.
+    let mut ms_sim = 0.0f64;
+    // Tempo dentro de `end_frame` (o swap): é a espera do vblank, e é o outro
+    // lado da conta `frame = cpu + swap + resto`.
+    let mut ms_swap = 0.0f64;
 
     while !sair {
         for evento in plataforma.poll_events() {
@@ -1542,6 +1625,7 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
 
         let agora = inicio.elapsed().as_secs_f64();
         let planejado = relogio.avancar(agora);
+        let t_sim = Instant::now();
         for _ in 0..planejado.ticks {
             passos_totais += 1;
             // Cliente LAN não simula o próprio carro: a posição vem do host.
@@ -1556,6 +1640,7 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
             }
             rede.passo_host(&mut corrida, 1.0 / TIQUE);
         }
+        ms_sim += t_sim.elapsed().as_secs_f64() * 1000.0;
 
         let dt = ultimo.elapsed().as_secs_f32().min(0.1);
         ultimo = Instant::now();
@@ -1610,7 +1695,9 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
                 }
             }
         }
+        let t_swap = Instant::now();
         render.end_frame(&janela);
+        ms_swap += t_swap.elapsed().as_secs_f64() * 1000.0;
         quadros += 1;
 
         if let Some(limite) = o.quadros {
@@ -1644,9 +1731,11 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
             // duplicada, com o último valor vencendo em silêncio. Duas fontes do
             // mesmo número envelhecem diferente; esta é a que não tem a corrida
             // em mãos.
-            "{{\"quadros\":{quadros},\"passos\":{passos_totais},\"segundos\":{decorrido:.3},\"fps\":{fps_medio:.1},\"fps_teto\":{},\"ms_cpu\":{:.2},\"particulas\":{},\"desenhos\":{},\"efeitos\":{{{}}},\"gles\":{},\"instancing\":{},\"escala\":{:.2},\"lan\":\"{:?}\",\"menu\":\"{}\",\"menu_linha\":{},\"perfil\":{},\"lan_acao\":\"{}\",\"veu\":{:.2},\"batches\":{},\"controles_evdev\":{},\"gamepad_sdl\":{},\"mapa_do_sistema\":{},\"contrato_evdev\":{},\"contrato_sdl\":{},\"botoes_de\":\"{}\",\"recursos\":{{\"malhas\":{},\"texturas\":{},\"shaders\":{}}},\"fase\":\"{:?}\",{}}}",
+            "{{\"quadros\":{quadros},\"passos\":{passos_totais},\"segundos\":{decorrido:.3},\"fps\":{fps_medio:.1},\"fps_teto\":{},\"ms_cpu\":{:.2},\"ms_sim\":{:.2},\"ms_swap\":{:.2},\"particulas\":{},\"desenhos\":{},\"efeitos\":{{{}}},\"gles\":{},\"instancing\":{},\"escala\":{:.2},\"lan\":\"{:?}\",\"menu\":\"{}\",\"menu_linha\":{},\"perfil\":{},\"lan_acao\":\"{}\",\"veu\":{:.2},\"batches\":{},\"controles_evdev\":{},\"gamepad_sdl\":{},\"mapa_do_sistema\":{},\"contrato_evdev\":{},\"contrato_sdl\":{},\"botoes_de\":\"{}\",\"recursos\":{{\"malhas\":{},\"texturas\":{},\"shaders\":{}}},\"gpu\":{{\"malhas\":{},\"vertices\":{},\"indices\":{},\"kb\":{}}},\"fase\":\"{:?}\",{}}}",
             o.fps,
             if quadros > 0 { ms_cpu / quadros as f64 } else { 0.0 },
+            if quadros > 0 { ms_sim / quadros as f64 } else { 0.0 },
+            if quadros > 0 { ms_swap / quadros as f64 } else { 0.0 },
             cena.particulas_vivas(),
             render.frame_counters().draw_calls,
             cena.efeitos_json(),
@@ -1678,6 +1767,10 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
             render.mesh_count(),
             render.texture_count(),
             render.shader_count(),
+            orcamento_gpu.malhas(),
+            orcamento_gpu.vertices,
+            orcamento_gpu.indices,
+            orcamento_gpu.kb(),
             corrida.fase,
             diagnostico(&corrida, &cena, &render)
         );
@@ -1689,7 +1782,7 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
             fps_medio,
             o.fps,
             hud::pontos(corrida.drift.total()),
-            corrida.desfecho.map(|d| d.titulo()).unwrap_or("em andamento")
+            corrida.desfecho.map(|d| d.titulo(idioma)).unwrap_or("em andamento")
         );
     }
     som.encerrar();

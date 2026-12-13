@@ -18,6 +18,8 @@
 //! resolução que satura nas pontas e o ciclo de ação da LAN podem ser testados
 //! sem aparelho — e é onde erros de "uma linha a mais" aparecem.
 
+use giochi_neon_drift_core::i18n::{texto, Chave, Idioma};
+
 /// A ação de LAN escolhida na linha do menu.
 ///
 /// Mora aqui e não em `rede` porque é uma escolha de **tela**: `rede` não
@@ -100,15 +102,26 @@ impl Linha {
     }
 
     /// Rótulo fixo da linha (o valor vem depois, entre colchetes).
-    fn rotulo(self) -> &'static str {
-        match self {
-            Linha::Mapa => "MAPA",
-            Linha::Dificuldade => "DIFICULDADE",
-            Linha::Qualidade => "QUALIDADE",
-            Linha::Perfil => "PERFIL",
-            Linha::Lan => "LAN",
-            Linha::Jogar => "JOGAR",
-        }
+    fn rotulo(self, idioma: Idioma) -> &'static str {
+        let chave = match self {
+            Linha::Mapa => Chave::MenuMapa,
+            Linha::Dificuldade => Chave::MenuDificuldade,
+            Linha::Qualidade => Chave::MenuQualidade,
+            Linha::Perfil => Chave::MenuPerfil,
+            Linha::Lan => Chave::MenuLan,
+            Linha::Jogar => Chave::MenuJogar,
+        };
+        texto(idioma, chave)
+    }
+
+    /// Texto de tela da ação de LAN (o `AcaoLan::rotulo` é o valor de máquina).
+    fn rotulo_lan(acao: AcaoLan, idioma: Idioma) -> &'static str {
+        let chave = match acao {
+            AcaoLan::Nada => Chave::LanDesligada,
+            AcaoLan::Hospedar => Chave::LanHospedar,
+            AcaoLan::Entrar => Chave::LanEntrar,
+        };
+        texto(idioma, chave)
     }
 }
 
@@ -189,6 +202,12 @@ pub struct Menu {
     escala: Option<f32>,
     perfil: bool,
     lan: AcaoLan,
+    /// Idioma dos rótulos e das dicas.
+    ///
+    /// Mora no menu, e não em cada chamada de `linhas`/`dica`, porque é estado
+    /// da **tela**: quem troca de língua no `--idioma` cria o menu já nela, e o
+    /// laço de quadro não precisa repassar o idioma a cada desenho.
+    idioma: Idioma,
 }
 
 impl Menu {
@@ -200,7 +219,21 @@ impl Menu {
             escala: None,
             perfil: false,
             lan: AcaoLan::Nada,
+            idioma: Idioma::default(),
         }
+    }
+
+    /// Idioma em vigor.
+    pub fn idioma(&self) -> Idioma {
+        self.idioma
+    }
+
+    /// Troca o idioma sem recriar o menu.
+    ///
+    /// Existe para o laço poder construir o menu pela escala (que já vem da
+    /// linha de comando) e só depois resolver a língua, sem perder o cursor.
+    pub fn definir_idioma(&mut self, idioma: Idioma) {
+        self.idioma = idioma;
     }
 
     /// O mesmo menu, já com a escala que veio da linha de comando.
@@ -351,12 +384,12 @@ impl Menu {
             ctx.dificuldade.to_uppercase(),
             rotulo_escala(self.escala),
             if self.perfil {
-                "LIGADO".into()
+                texto(self.idioma, Chave::ValorLigado).to_owned()
             } else {
-                "DESLIGADO".into()
+                texto(self.idioma, Chave::ValorDesligado).to_owned()
             },
             if ctx.rede.is_empty() {
-                self.lan.rotulo().to_uppercase()
+                Linha::rotulo_lan(self.lan, self.idioma).to_owned()
             } else {
                 // Com a LAN no ar o valor não se escolhe: a linha vira o estado.
                 ctx.rede.to_uppercase()
@@ -367,7 +400,7 @@ impl Menu {
             .map(|i| {
                 let selecionada = i == self.indice;
                 let marcador = if selecionada { "> " } else { "  " };
-                let rotulo = Linha::do_indice(i).rotulo();
+                let rotulo = Linha::do_indice(i).rotulo(self.idioma);
                 // Rótulo alinhado à esquerda na largura do maior deles
                 // ("DIFICULDADE"): sem isso os colchetes saem em escada e o
                 // menu lê como uma lista de frases, não como uma tabela de
@@ -387,19 +420,20 @@ impl Menu {
     /// cada botão faz **naquela linha**: foi a falta disso que deixou a LAN e a
     /// escala invisíveis por três versões.
     pub fn dica(&self, ctx: &Contexto<'_>, lan_ativa: bool) -> String {
+        let idioma = self.idioma;
         match self.linha() {
-            Linha::Mapa => "ESQ/DIR TROCA O MAPA".into(),
+            Linha::Mapa => texto(idioma, Chave::DicaMapa).into(),
             Linha::Dificuldade => ctx.dificuldade_dica.to_uppercase(),
-            Linha::Qualidade => "ESQ/DIR MUDA A RESOLUCAO INTERNA".into(),
-            Linha::Perfil => "ESQ/DIR OU A LIGA O OVERLAY".into(),
+            Linha::Qualidade => texto(idioma, Chave::DicaQualidade).into(),
+            Linha::Perfil => texto(idioma, Chave::DicaPerfil).into(),
             Linha::Lan => {
                 if lan_ativa {
-                    "A DESLIGA A LAN".into()
+                    texto(idioma, Chave::DicaLanDesliga).into()
                 } else {
-                    "ESQ/DIR ESCOLHE   A EXECUTA".into()
+                    texto(idioma, Chave::DicaLanEscolhe).into()
                 }
             }
-            Linha::Jogar => "A OU START COMECAM A CORRIDA".into(),
+            Linha::Jogar => texto(idioma, Chave::DicaJogar).into(),
         }
     }
 }
@@ -623,5 +657,50 @@ mod testes {
         menu.navegar(0);
         assert_eq!(menu.indice(), 0);
         assert_eq!(menu.ajustar(0), Pedido::Nada);
+    }
+
+    #[test]
+    fn o_menu_em_ingles_nao_deixa_rotulo_portugues() {
+        // O defeito que este teste pega é o de sempre: traduzir o menu e
+        // esquecer a dica (ou o contrário), deixando metade da tela numa língua.
+        let mut menu = Menu::nova();
+        menu.definir_idioma(Idioma::En);
+        let ctx = contexto();
+        let linhas: String = menu
+            .linhas(&ctx)
+            .iter()
+            .map(|(texto, _)| texto.clone())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for palavra in ["MAPA", "DIFICULDADE", "QUALIDADE", "PERFIL", "JOGAR", "DESLIGADO"] {
+            assert!(
+                !linhas.contains(palavra),
+                "o menu inglês ainda diz {palavra}: {linhas}"
+            );
+        }
+        assert!(linhas.contains("TRACK"), "{linhas}");
+        assert!(linhas.contains("PLAY"), "{linhas}");
+
+        // A dica de cada linha também vem do catálogo.
+        for indice in 0..LINHAS {
+            let mut menu = Menu::nova();
+            menu.definir_idioma(Idioma::En);
+            for _ in 0..indice {
+                menu.navegar(1);
+            }
+            let dica = menu.dica(&ctx, false);
+            for palavra in ["TROCA", "MUDA", "ESCOLHE", "COMECAM"] {
+                assert!(!dica.contains(palavra), "dica {indice} ainda diz {palavra}: {dica}");
+            }
+        }
+    }
+
+    #[test]
+    fn o_idioma_padrao_do_menu_e_o_portugues() {
+        // O README cita os rótulos em português; trocar o padrão mudaria a tela
+        // de quem nunca pediu outra língua.
+        assert_eq!(Menu::nova().idioma(), Idioma::PtBr);
+        let linhas = Menu::nova().linhas(&contexto());
+        assert_eq!(linhas[5].0.trim(), "JOGAR");
     }
 }

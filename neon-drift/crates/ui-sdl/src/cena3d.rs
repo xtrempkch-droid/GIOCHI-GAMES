@@ -27,6 +27,7 @@ use giochi_neon_drift_core::corrida::{Corrida, Fase};
 use giochi_neon_drift_core::mapa::Cenario;
 use giochi_neon_drift_core::fonte;
 use giochi_neon_drift_core::hud;
+use giochi_neon_drift_core::i18n::{texto, Chave, Idioma};
 use giochi_neon_drift_core::pista::{Pista, Ponto};
 use giochi_neon_drift_core::{COR_JOGADOR, CORES_ADVERSARIOS, NOME};
 
@@ -531,6 +532,14 @@ pub struct Cena3D {
     instancing: bool,
 
     rotacao: Rotacao,
+    /// O quad unitário que representa **malha vazia** (material sem geometria no mapa).
+    ///
+    /// Todas as malhas vazias compartilham este handle e o desenho as pula: um
+    /// draw call de um quad em `IDENTITY` não desenha nada que o jogador veja e
+    /// custa **0,15 ms** no Mali do X55 (medido: 1 draw = 1,19 ms, 62 draws =
+    /// 9,48 ms). Com oito materiais vazios por mapa eram oito chamadas — 1,2 ms
+    /// por quadro para desenhar o nada.
+    vazia: MeshHandle,
     /// Medidas da tela de projeto no quadro corrente (paisagem nos dois sentidos).
     largura_projeto: f32,
     altura_projeto: f32,
@@ -590,9 +599,95 @@ pub struct Cena3D {
     menu_dica: String,
     /// Quantas malhas estáticas vieram de um `StaticBatch` da engine.
     batches: usize,
+    /// Idioma dos textos que a cena desenha (título, legenda, resultado).
+    ///
+    /// A cena **desenha** o texto; quem escolhe a língua é o laço
+    /// (`Cena3D::com_idioma`). Não lê o ambiente aqui para um teste de desenho
+    /// não depender do `GIOCHI_IDIOMA` de quem roda `cargo test`.
+    idioma: Idioma,
     // O contador de chamadas de desenho **não** mora aqui: quem conta é a
     // engine (`RenderContext3D::frame_counters`), no ponto em que a chamada é
     // emitida. Ver o comentário de `diagnostico` em `main.rs`.
+}
+
+/// As três partes que `--so mundo` deixa de fora.
+const PARTES_MOVEIS: [&str; 3] = ["carros", "particulas", "hud"];
+
+/// `true` quando `nome` deve ser desenhado, dado o filtro de `--so`.
+///
+/// `None` desenha tudo. `Some("mundo")` desenha a geometria estática e **nada**
+/// das partes móveis — é o que separa "o mundo custa" de "carro, partícula e HUD
+/// custam". Qualquer outro filtro desenha **só** o que ele nomeia.
+///
+/// Pura e livre de GL de propósito: é regra de diagnóstico, e um instrumento de
+/// medição que não dá para testar é um instrumento que mente — foi o que
+/// aconteceu quando as três partes móveis ficaram atrás de `so.is_none()` e
+/// `--so carros` respondia "0 desenhos, 59,5 fps".
+fn deve_desenhar(so: Option<&str>, nome: &str) -> bool {
+    match so {
+        None => true,
+        Some("mundo") => !PARTES_MOVEIS.contains(&nome),
+        Some(filtro) => filtro == nome,
+    }
+}
+
+/// Bytes que um vértice ocupa na engine: `position` (3 f32) + `normal` (3 f32)
+/// + `uv` (2 f32) = 8 × 4 B. É a conta do orçamento de malhas (A4).
+pub const BYTES_POR_VERTICE: u32 = 32;
+
+/// Bytes que um índice ocupa: a engine usa `u32`, o que permite passar de 65 535
+/// vértices por malha em troca de 4 B por índice.
+pub const BYTES_POR_INDICE: u32 = 4;
+
+/// Uma linha do orçamento de malhas: um material e o que ele custa na GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MalhaOrcamento {
+    /// Nome do material, o mesmo do log e do `--so`.
+    pub nome: &'static str,
+    /// Vértices no VBO (o que a engine subiu, não o que o arquivo declara).
+    pub vertices: u32,
+    /// Índices no IBO.
+    pub indices: u32,
+    /// Handle da engine.
+    ///
+    /// Dois materiais podem apontar para o **mesmo** buffer — é o caso de todas
+    /// as malhas vazias, que compartilham um quad. O total desconta a
+    /// repetição; a linha mantém o número do material porque é ele que o
+    /// `--so` e o log nomeiam.
+    pub malha: MeshHandle,
+}
+
+impl MalhaOrcamento {
+    /// Bytes de GPU desta malha.
+    pub fn bytes(&self) -> u64 {
+        u64::from(self.vertices) * u64::from(BYTES_POR_VERTICE)
+            + u64::from(self.indices) * u64::from(BYTES_POR_INDICE)
+    }
+}
+
+/// O orçamento de malhas da cena inteira.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Orcamento {
+    /// Uma linha por material, na ordem em que o desenho as usa.
+    pub linhas: Vec<MalhaOrcamento>,
+    /// Total de vértices na GPU.
+    pub vertices: u64,
+    /// Total de índices na GPU.
+    pub indices: u64,
+    /// Total em bytes (VBO + IBO).
+    pub bytes: u64,
+}
+
+impl Orcamento {
+    /// Quantas malhas (materiais) a cena tem na GPU.
+    pub fn malhas(&self) -> usize {
+        self.linhas.len()
+    }
+
+    /// Total em KiB, para o `--json` e para o portão de memória.
+    pub fn kb(&self) -> u64 {
+        self.bytes / 1024
+    }
 }
 
 impl Cena3D {
@@ -643,6 +738,111 @@ impl Cena3D {
     /// Quantas malhas estáticas a cena montou (diagnóstico).
     pub fn batches(&self) -> usize {
         self.batches
+    }
+
+    /// Mede o **orçamento de malhas** da cena: quanto de VBO/IBO está na GPU.
+    ///
+    /// A conta é a da engine, não a do arquivo: `mesh_vertex_count` e
+    /// `mesh_index_count` devolvem o que o buffer ocupa depois do upload, e é
+    /// isso que o Mali-G31 paga. Um `.obj` de 28 vértices pode virar mais que
+    /// isso quando o loader triangula quads e duplica vértices por normal — a
+    /// diferença é justamente a que "medir o arquivo" esconde.
+    ///
+    /// Custa uma varredura de handles, sem chamada de GL: é seguro chamar no
+    /// fim de um quadro e no `--json`.
+    pub fn orcamento(&self, render: &RenderContext3D) -> Orcamento {
+        fn linha(
+            render: &RenderContext3D,
+            nome: &'static str,
+            malha: MeshHandle,
+        ) -> MalhaOrcamento {
+            MalhaOrcamento {
+                nome,
+                vertices: render.mesh_vertex_count(malha),
+                indices: render.mesh_index_count(malha),
+                malha,
+            }
+        }
+
+        let mut linhas = vec![
+            linha(render, "asfalto_t", self.asfalto_t),
+            linha(render, "concreto_t", self.concreto_t),
+            linha(render, "pedra_t", self.pedra_t),
+            linha(render, "mata_t", self.mata_t),
+            linha(render, "guarda_t", self.guarda_t),
+            linha(render, "xadrez_t", self.xadrez_t),
+            linha(render, "painel_t", self.painel_t),
+            linha(render, "faixas_t", self.faixas_t),
+            linha(render, "grade_t", self.grade_t),
+            linha(render, "cubo", self.cubo),
+            linha(render, "asfalto", self.asfalto),
+            linha(render, "guia_a", self.guia_a),
+            linha(render, "guia_b", self.guia_b),
+            linha(render, "muros", self.muros),
+            linha(render, "neon", self.neon),
+            linha(render, "neon_b", self.neon_b),
+            linha(render, "reflexos", self.reflexos),
+            linha(render, "poco_luz", self.poco_luz),
+            linha(render, "telhados", self.telhados),
+            linha(render, "longe", self.longe),
+            linha(render, "morros", self.morros),
+            linha(render, "predios_a", self.predios_a),
+            linha(render, "predios_b", self.predios_b),
+            linha(render, "predios_c", self.predios_c),
+            linha(render, "janelas", self.janelas),
+            linha(render, "tunel", self.tunel),
+            linha(render, "tunel_luzes", self.tunel_luzes),
+            linha(render, "tunel_luzes_b", self.tunel_luzes_b),
+            linha(render, "largada_b", self.largada_b),
+            linha(render, "poste_proto", self.poste_proto),
+            linha(render, "cone_proto", self.cone_proto),
+            linha(render, "portal", self.portal),
+            linha(render, "corpo", self.corpo),
+            linha(render, "cabine", self.cabine),
+            linha(render, "rodas", self.rodas),
+            linha(render, "farois", self.farois),
+            linha(render, "lanternas", self.lanternas),
+            linha(render, "quad", self.quad),
+        ];
+        // As formas do atlas são todas o mesmo quad (4 vértices, 6 índices); somar
+        // uma linha por forma diria "38 malhas" quando o que importa é o total.
+        let mut sprites_vertices = 0;
+        let mut sprites_indices = 0;
+        for malha in &self.sprites {
+            sprites_vertices += render.mesh_vertex_count(*malha);
+            sprites_indices += render.mesh_index_count(*malha);
+        }
+        if !self.sprites.is_empty() {
+            linhas.push(MalhaOrcamento {
+                nome: "sprites",
+                vertices: sprites_vertices,
+                indices: sprites_indices,
+                // As formas do atlas são malhas distintas; o handle `0` é
+                // inválido e nunca casa com um material real, então a linha
+                // entra na soma sem deduplicar.
+                malha: 0,
+            });
+        }
+
+        // Handles **únicos**: depois que todas as malhas vazias passaram a
+        // apontar para o mesmo quad, somar as linhas contaria o mesmo VBO oito
+        // vezes. O `--orcamento` promete bytes de GPU, e um buffer conta uma vez.
+        let mut vistos: std::collections::HashSet<MeshHandle> = std::collections::HashSet::new();
+        let mut vertices = 0u64;
+        let mut indices = 0u64;
+        for linha in &linhas {
+            if linha.malha != 0 && !vistos.insert(linha.malha) {
+                continue;
+            }
+            vertices += u64::from(linha.vertices);
+            indices += u64::from(linha.indices);
+        }
+        Orcamento {
+            bytes: vertices * u64::from(BYTES_POR_VERTICE) + indices * u64::from(BYTES_POR_INDICE),
+            linhas,
+            vertices,
+            indices,
+        }
     }
 
     /// Libera **explicitamente** todas as malhas, texturas e shaders da cena.
@@ -749,36 +949,41 @@ impl Cena3D {
         };
         let texturas = TexturasGpu::criar(render)?;
         let texturizado = render.create_builtin_shader(BuiltinShader::Textured)?;
-        let asfalto_t = criar(render, &mundo.asfalto_t)?;
-        let concreto_t = criar(render, &mundo.concreto_t)?;
-        let pedra_t = criar(render, &mundo.pedra_t)?;
-        let mata_t = criar(render, &mundo.mata_t)?;
-        let guarda_t = criar(render, &mundo.guarda_t)?;
-        let xadrez_t = criar(render, &mundo.xadrez_t)?;
-        let painel_t = criar(render, &mundo.painel_t)?;
-        let faixas_t = criar(render, &mundo.faixas_t)?;
-        let grade_t = criar(render, &mundo.grade_t)?;
+        // O handle das malhas vazias nasce **antes** de tudo: os nove materiais
+        // texturizados já podem estar sem geometria no mapa, e eles precisam
+        // apontar para ele.
+        let (qv, qi) = malha::quad();
+        let vazia = render.create_mesh(&qv, &qi)?;
+        let asfalto_t = criar(render, &mundo.asfalto_t, vazia)?;
+        let concreto_t = criar(render, &mundo.concreto_t, vazia)?;
+        let pedra_t = criar(render, &mundo.pedra_t, vazia)?;
+        let mata_t = criar(render, &mundo.mata_t, vazia)?;
+        let guarda_t = criar(render, &mundo.guarda_t, vazia)?;
+        let xadrez_t = criar(render, &mundo.xadrez_t, vazia)?;
+        let painel_t = criar(render, &mundo.painel_t, vazia)?;
+        let faixas_t = criar(render, &mundo.faixas_t, vazia)?;
+        let grade_t = criar(render, &mundo.grade_t, vazia)?;
         let cubo = render.create_cube_mesh(1.0)?;
 
-        let asfalto = criar(render, &mundo.asfalto)?;
-        let guia_a = criar(render, &mundo.guia_a)?;
-        let guia_b = criar(render, &mundo.guia_b)?;
-        let muros = criar(render, &mundo.muros)?;
-        let neon = criar(render, &mundo.neon)?;
-        let neon_b = criar(render, &mundo.neon_b)?;
-        let reflexos = criar(render, &mundo.reflexos)?;
-        let poco_luz = criar(render, &mundo.poco_luz)?;
-        let telhados = criar(render, &mundo.telhados)?;
-        let longe = criar(render, &mundo.longe)?;
-        let morros = criar(render, &mundo.morros)?;
-        let predios_a = criar(render, &mundo.predios_a)?;
-        let predios_b = criar(render, &mundo.predios_b)?;
-        let predios_c = criar(render, &mundo.predios_c)?;
-        let janelas = criar(render, &mundo.janelas)?;
-        let tunel = criar(render, &mundo.tunel)?;
-        let tunel_luzes = criar(render, &mundo.tunel_luzes)?;
-        let tunel_luzes_b = criar(render, &mundo.tunel_luzes_b)?;
-        let largada_b = criar(render, &mundo.largada_b)?;
+        let asfalto = criar(render, &mundo.asfalto, vazia)?;
+        let guia_a = criar(render, &mundo.guia_a, vazia)?;
+        let guia_b = criar(render, &mundo.guia_b, vazia)?;
+        let muros = criar(render, &mundo.muros, vazia)?;
+        let neon = criar(render, &mundo.neon, vazia)?;
+        let neon_b = criar(render, &mundo.neon_b, vazia)?;
+        let reflexos = criar(render, &mundo.reflexos, vazia)?;
+        let poco_luz = criar(render, &mundo.poco_luz, vazia)?;
+        let telhados = criar(render, &mundo.telhados, vazia)?;
+        let longe = criar(render, &mundo.longe, vazia)?;
+        let morros = criar(render, &mundo.morros, vazia)?;
+        let predios_a = criar(render, &mundo.predios_a, vazia)?;
+        let predios_b = criar(render, &mundo.predios_b, vazia)?;
+        let predios_c = criar(render, &mundo.predios_c, vazia)?;
+        let janelas = criar(render, &mundo.janelas, vazia)?;
+        let tunel = criar(render, &mundo.tunel, vazia)?;
+        let tunel_luzes = criar(render, &mundo.tunel_luzes, vazia)?;
+        let tunel_luzes_b = criar(render, &mundo.tunel_luzes_b, vazia)?;
+        let largada_b = criar(render, &mundo.largada_b, vazia)?;
 
         let carro = malha::carro();
         // A lataria vem de `.obj` (com normais e triangulação garantidas pelo
@@ -838,8 +1043,10 @@ impl Cena3D {
             mundo.portais_inst.len()
         );
 
-        let (qv, qi) = malha::quad();
-        let quad = render.create_mesh(&qv, &qi)?;
+        // O quad do HUD é o mesmo das malhas vazias: `create_mesh` gera um VBO
+        // por chamada, e dois quads idênticos seriam 152 B e um handle a mais
+        // no `recursos` sem desenhar nada de diferente.
+        let quad = vazia;
 
         // Atlas de sprites: uma textura, uma malha por forma.
         //
@@ -994,7 +1201,25 @@ impl Cena3D {
             menu_linhas: Vec::new(),
             menu_dica: String::new(),
             batches,
+            vazia,
+            idioma: Idioma::default(),
         })
+    }
+
+    /// Fixa o idioma dos textos que a cena desenha.
+    ///
+    /// Consome e devolve `self` para o laço montar a cena numa expressão só
+    /// (`Cena3D::nova(..)?.com_idioma(idioma)`), e para não existir cena com
+    /// metade dos textos numa língua e metade na outra.
+    #[must_use]
+    pub fn com_idioma(mut self, idioma: Idioma) -> Self {
+        self.idioma = idioma;
+        self
+    }
+
+    /// Idioma em vigor na cena.
+    pub fn idioma(&self) -> Idioma {
+        self.idioma
     }
 
     /// Chamadas de desenho do último quadro.
@@ -1110,7 +1335,7 @@ impl Cena3D {
                 multiplicar(GRADE_NEON, pulso_barreira),
             ),
         ] {
-            if self.quero(nome) && !self.desligado(parte_de_textura(nome)) {
+            if malha != self.vazia && self.quero(nome) && !self.desligado(parte_de_textura(nome)) {
                 // A ordem é a da engine 0.4.0: textura antes do modelo. Na 0.2.2 era
                 // `(malha, shader, modelo, camera, textura, tint)`; trocar sem avisar
                 // daria erro de tipo, mas a mensagem fala de `Transform3D` esperado
@@ -1140,7 +1365,7 @@ impl Cena3D {
             ("longe", self.longe, PREDIO_LONGE),
             ("morros", self.morros, MORRO),
         ] {
-            if self.quero(nome) && !self.desligado(nome) {
+            if malha != self.vazia && self.quero(nome) && !self.desligado(nome) {
                 render.draw_mesh_colored(malha, self.phong, &ident, &camera, cor)?;
             }
         }
@@ -1179,7 +1404,7 @@ impl Cena3D {
             ("poco_luz", self.poco_luz, multiplicar(POCA_LUZ, pulso)),
             ("reflexos", self.reflexos, multiplicar(REFLEXO, pulso)),
         ] {
-            if self.quero(nome) && !self.desligado(nome) {
+            if malha != self.vazia && self.quero(nome) && !self.desligado(nome) {
                 render.draw_mesh_colored(malha, self.phong, &ident, &camera, cor)?;
             }
         }
@@ -1207,17 +1432,22 @@ impl Cena3D {
         render.set_light(self.luz_mundo);
 
         // ── carros, partículas e HUD ──────────────────────────────
-        if self.so.is_none() {
-            if !self.desligado("carros") {
-                self.desenhar_carros(render, corrida, &camera)?;
-            }
-            if !self.desligado("particulas") {
-                self.desenhar_particulas(render, &camera)?;
-                self.desenhar_fragmentos(render, &camera)?;
-            }
-            if !self.desligado("hud") {
-                self.desenhar_hud(render, corrida)?;
-            }
+        //
+        // `--so carros` **desenha os carros**. A versão anterior gateava as três
+        // partes em `so.is_none()`, então `--so carros` não desenhava nada e
+        // reportava 59,5 fps com 0 desenhos — um instrumento de medição que
+        // mentia sobre o que mediu. As partes passam pela mesma função `quero`
+        // que os materiais do mundo, e `--so mundo` continua desenhando **só** o
+        // mundo (é o que separa "o mundo custa" de "o resto custa").
+        if self.quero("carros") && !self.desligado("carros") {
+            self.desenhar_carros(render, corrida, &camera)?;
+        }
+        if self.quero("particulas") && !self.desligado("particulas") {
+            self.desenhar_particulas(render, &camera)?;
+            self.desenhar_fragmentos(render, &camera)?;
+        }
+        if self.quero("hud") && !self.desligado("hud") {
+            self.desenhar_hud(render, corrida)?;
         }
 
         Ok(())
@@ -1285,14 +1515,9 @@ impl Cena3D {
             .unwrap_or(false)
     }
 
+    /// `true` quando `nome` deve ser desenhado neste quadro.
     fn quero(&self, nome: &str) -> bool {
-        match &self.so {
-            None => true,
-            // `--so mundo` desenha toda a geometria estática e **nada** mais:
-            // é o que separa "o mundo custa" de "carro, partícula e HUD custam".
-            Some(filtro) if filtro == "mundo" => true,
-            Some(filtro) => filtro == nome,
-        }
+        deve_desenhar(self.so.as_deref(), nome)
     }
 
     fn atualizar_camera(&mut self, corrida: &Corrida, dt: f32) {
@@ -1913,12 +2138,13 @@ impl Cena3D {
             NEON_CIANO,
         )?;
 
-        let sub = fonte::largura_texto("CORRIDA NOTURNA ARCADE") as f32 * (escala * 0.45);
+        let subtitulo = texto(self.idioma, Chave::TituloSubtitulo);
+        let sub = fonte::largura_texto(subtitulo) as f32 * (escala * 0.45);
         self.texto(
             render,
             inst,
             camera,
-            "CORRIDA NOTURNA ARCADE",
+            subtitulo,
             (largura - sub) * 0.5,
             altura * 0.10 + escala * 9.0,
             escala * 0.45,
@@ -1935,11 +2161,11 @@ impl Cena3D {
             // Cartão fixo: sem menu, o estado tem de continuar legível.
             for (texto, cor) in [
                 (
-                    format!("MAPA  {}", corrida.mapa.nome.to_uppercase()),
+                    format!("{}  {}", texto(self.idioma, Chave::MenuMapa), corrida.mapa.nome.to_uppercase()),
                     NEON_CIANO,
                 ),
                 (
-                    corrida.dificuldade.nome().to_uppercase(),
+                    corrida.dificuldade.nome(self.idioma).to_uppercase(),
                     Color3D::new(0.95, 0.72, 1.0, 1.0),
                 ),
             ] {
@@ -2003,9 +2229,9 @@ impl Cena3D {
         // jogo de handheld, e a legenda tem de funcionar com o que o aparelho
         // tem. As teclas continuam valendo, mas não são o caminho principal.
         let controles = [
-            "ANALOGICO/DIRECIONAL VIRAR   A OU GATILHO ACELERAR",
-            "B OU GATILHO FREAR   L1/R1 DERRAPAR   L2/R2 NITRO",
-            "X OVERLAY   START JOGAR   Y VOLTAR",
+            texto(self.idioma, Chave::ControlesLinha1),
+            texto(self.idioma, Chave::ControlesLinha2),
+            texto(self.idioma, Chave::ControlesLinha3),
         ];
         let escala_controles = linha_altura * 0.72;
         let mut y = altura * 0.78;
@@ -2042,7 +2268,7 @@ impl Cena3D {
             render,
             inst,
             camera,
-            &hud::volta(corrida.volta, corrida.total_voltas),
+            &hud::volta(corrida.volta, corrida.total_voltas, self.idioma),
             largura * 0.03,
             altura * 0.04,
             escala,
@@ -2052,7 +2278,7 @@ impl Cena3D {
             render,
             inst,
             camera,
-            &hud::posicao(corrida.posicao, corrida.adversarios.len() + 1),
+            &hud::posicao(corrida.posicao, corrida.adversarios.len() + 1, self.idioma),
             largura * 0.03,
             altura * 0.04 + escala * 10.0,
             escala,
@@ -2230,11 +2456,19 @@ impl Cena3D {
     ) -> Result<(), Box<dyn Error>> {
         let escala = (largura / 200.0).clamp(2.0, 5.0);
 
+        // O título do resultado vem do catálogo, não de um literal: é a mesma
+        // frase que o `--json` e o `eprintln` de fim reportam pela
+        // `Desfecho::titulo`, e duas cópias dela envelheceriam diferente.
         let (titulo, cor) = match corrida.desfecho {
-            Some(giochi_neon_drift_core::Desfecho::Vitoria) => ("VITORIA", NEON_CIANO),
-            Some(giochi_neon_drift_core::Desfecho::ChegouDepois) => ("DERROTA", NEON_MAGENTA),
-            Some(giochi_neon_drift_core::Desfecho::TempoEsgotado) => ("TEMPO ESGOTADO", NEON_MAGENTA),
-            None => ("FIM", NEON_CIANO),
+            Some(desfecho) => (
+                desfecho.titulo(self.idioma),
+                if desfecho == giochi_neon_drift_core::Desfecho::Vitoria {
+                    NEON_CIANO
+                } else {
+                    NEON_MAGENTA
+                },
+            ),
+            None => (texto(self.idioma, Chave::DesfechoFim), NEON_CIANO),
         };
         let w = fonte::largura_texto(titulo) as f32 * escala;
         self.texto(
@@ -2249,8 +2483,16 @@ impl Cena3D {
         )?;
 
         let linhas = [
-            format!("POSICAO {}", corrida.posicao),
-            format!("TEMPO {}", hud::tempo(corrida.tempo)),
+            format!(
+                "{} {}",
+                texto(self.idioma, Chave::ResultadoPosicao),
+                corrida.posicao
+            ),
+            format!(
+                "{} {}",
+                texto(self.idioma, Chave::ResultadoTempo),
+                hud::tempo(corrida.tempo)
+            ),
             format!("DRIFT {}", hud::pontos(corrida.drift.pontos)),
         ];
         let escala_corpo = escala * 0.7;
@@ -2271,7 +2513,7 @@ impl Cena3D {
         }
 
         let pisca = 0.55 + 0.45 * (self.tempo * 4.0).sin();
-        let dica = "A OU START  REINICIAR";
+        let dica = texto(self.idioma, Chave::ResultadoReiniciar);
         let wd = fonte::largura_texto(dica) as f32 * escala_corpo;
         self.texto(
             render,
@@ -2286,7 +2528,7 @@ impl Cena3D {
         // A segunda saída, menor: reiniciar é o que o dedo procura, voltar ao
         // menu é o que ele precisa quando o resultado foi ruim. Sem esta linha,
         // o único caminho de volta seria matar o jogo.
-        let sair = "Y  VOLTAR AO MENU";
+        let sair = texto(self.idioma, Chave::ResultadoMenu);
         let ws = fonte::largura_texto(sair) as f32 * (escala_corpo * 0.8);
         self.texto(
             render,
@@ -2680,12 +2922,16 @@ impl Mundo {
     }
 }
 
-fn criar(render: &mut RenderContext3D, c: &Construtor) -> Result<MeshHandle, Box<dyn Error>> {
+fn criar(
+    render: &mut RenderContext3D,
+    c: &Construtor,
+    vazia: MeshHandle,
+) -> Result<MeshHandle, Box<dyn Error>> {
     // Malha vazia não vai para a GPU: `create_mesh` recusaria, e o erro
-    // apareceria como falha de abertura do jogo.
+    // apareceria como falha de abertura do jogo. Todas apontam para o **mesmo**
+    // quad, e [`Cena3D::desenhar`] as pula — ver o campo `vazia`.
     if c.vazio() {
-        let (v, i) = malha::quad();
-        return Ok(render.create_mesh(&v, &i)?);
+        return Ok(vazia);
     }
     // Todas as peças de um material já vêm concatenadas pelo `Construtor` do
     // jogo; o `StaticBatchBuilder` da engine é quem compõe o modelo final. O
@@ -5066,5 +5312,35 @@ mod testes {
         assert_eq!(c.position, Vec3::ZERO);
         assert_eq!(c.target, Vec3::new(0.0, 0.0, -1.0));
         assert!(c.aspect > 1.3 && c.aspect < 1.4, "aspecto {}", c.aspect);
+    }
+
+    #[test]
+    fn o_filtro_so_desenha_o_que_nomeia() {
+        // O defeito que este teste trava: com as partes móveis atrás de
+        // `so.is_none()`, `--so carros` desenhava **zero** e reportava 59,5 fps,
+        // e a próxima sessão leria isso como "carro é grátis".
+        assert!(deve_desenhar(Some("carros"), "carros"));
+        assert!(!deve_desenhar(Some("carros"), "hud"));
+        assert!(!deve_desenhar(Some("carros"), "particulas"));
+        assert!(deve_desenhar(Some("hud"), "hud"));
+        assert!(deve_desenhar(Some("particulas"), "particulas"));
+
+        // `--so mundo` continua sendo "o mundo e mais nada".
+        for parte in PARTES_MOVEIS {
+            assert!(
+                !deve_desenhar(Some("mundo"), parte),
+                "--so mundo não pode desenhar {parte}"
+            );
+        }
+        assert!(deve_desenhar(Some("mundo"), "asfalto_t"));
+        assert!(deve_desenhar(Some("mundo"), "neon"));
+
+        // Sem filtro, tudo.
+        for nome in ["carros", "hud", "particulas", "mundo"] {
+            assert!(
+                deve_desenhar(None, nome),
+                "sem --so, {nome} tem de desenhar"
+            );
+        }
     }
 }

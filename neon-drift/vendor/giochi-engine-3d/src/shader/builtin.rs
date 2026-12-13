@@ -37,11 +37,12 @@ pub enum BuiltinShader {
     /// # Por que este não existe na engine de origem
     ///
     /// É acréscimo **deste recorte**, feito para o neon-drift (AGENTS.md §32) e
-    /// não enviado rio acima. A regra do repositório é que `vendor/` é cópia e
-    /// não se edita; a exceção tem de ser reconhecida aqui, no ponto de uso, e
-    /// reaplicada a cada sincronização — senão a atualização apaga o shader e o
-    /// sintoma é o atlas desenhando tudo preto, porque `create_builtin_shader`
-    /// devolve erro e quem chamou pode não olhar.
+    /// não enviado rio acima — continua ausente na `v0.5.4` (verificado na
+    /// sincronização de 03/12/2026). A regra do repositório é que `vendor/` é
+    /// cópia e não se edita; a exceção tem de ser reconhecida aqui, no ponto de
+    /// uso, e reaplicada a cada sincronização — senão a atualização apaga o
+    /// shader e o sintoma é o atlas desenhando tudo preto, porque
+    /// `create_builtin_shader` devolve erro e quem chamou pode não olhar.
     TexturedInstanced,
 }
 
@@ -228,16 +229,6 @@ mod tests {
         // missing uniform, which GL reports as nothing at all -- `get_uniform_location`
         // returns null and `set_*` silently skips it. The scene then renders unlit with
         // no error anywhere, so the names are pinned here.
-        /// Whether `source` has a declaration line for `name`.
-        ///
-        /// Matching a whole line rather than a substring keeps a name mentioned inside a
-        /// comment from satisfying the test.
-        fn declares(source: &str, name: &str) -> bool {
-            source
-                .lines()
-                .any(|line| line.trim_start().starts_with("uniform ") && line.contains(name))
-        }
-
         let fragment = BuiltinShader::Phong.fragment_source();
         for uniform in [
             "u_color",
@@ -247,6 +238,8 @@ mod tests {
             "u_specular_strength",
             "u_shininess",
             "u_camera_position",
+            "u_emissive",
+            "u_metallic",
         ] {
             assert!(
                 declares(fragment, uniform),
@@ -259,6 +252,56 @@ mod tests {
             assert!(
                 declares(vertex, uniform),
                 "the phong vertex shader must declare {uniform}"
+            );
+        }
+    }
+
+    /// Whether `source` has a declaration line for `name`.
+    ///
+    /// Matching a whole line rather than a substring keeps a name mentioned inside a
+    /// comment from satisfying a test.
+    fn declares(source: &str, name: &str) -> bool {
+        source
+            .lines()
+            .any(|line| line.trim_start().starts_with("uniform ") && line.contains(name))
+    }
+
+    #[test]
+    fn every_builtin_fragment_shader_applies_fog() {
+        // Fog is a standard-shader feature (docs/3D.md §5.1), not an opt-in shader
+        // variant: every built-in that can be drawn must fade into the same colour, or
+        // a scene changes look depending on which shader its material picked.
+        for shader in BuiltinShader::ALL {
+            let fragment = shader.fragment_source();
+            for uniform in [
+                "u_fog_color",
+                "u_fog_start",
+                "u_fog_end",
+                "u_fog_density",
+                "u_fog_enabled",
+                "u_camera_position",
+            ] {
+                assert!(
+                    declares(fragment, uniform),
+                    "{} fragment shader must declare {uniform}",
+                    shader.name()
+                );
+            }
+
+            assert!(
+                fragment.contains("fog_factor"),
+                "{} does not compute a fog factor",
+                shader.name()
+            );
+            assert!(
+                fragment.contains("v_world_position"),
+                "{} needs the world position for fog",
+                shader.name()
+            );
+            assert!(
+                shader.vertex_source().contains("v_world_position"),
+                "{} must interpolate v_world_position",
+                shader.name()
             );
         }
     }

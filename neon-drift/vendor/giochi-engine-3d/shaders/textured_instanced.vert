@@ -28,6 +28,12 @@ attribute vec4 a_model_3;
 
 varying vec2 v_uv;
 varying vec3 v_normal;
+// Fog from the v0.5.3 Production Pack measures distance in **world** space, so the
+// fragment stage declares this varying and the link fails without it ("fragment
+// shader input `v_world_position` has no matching output in the previous stage").
+// Enquanto este shader for acréscimo local, ele tem de acompanhar o contrato do
+// `textured.frag` da engine — foi o que a sincronização para a 0.5.4 exigiu.
+varying vec3 v_world_position;
 
 void main() {
     mat4 model = mat4(a_model_0, a_model_1, a_model_2, a_model_3);
@@ -36,6 +42,7 @@ void main() {
     // The UV comes from the mesh, not the instance: every copy of a quad samples
     // the same atlas cell, which is why a sprite batch is one mesh per material.
     v_uv = a_uv;
+    v_world_position = world.xyz;
     v_normal = mat3(model) * a_normal;
 
     gl_Position = u_view_proj * world;

@@ -242,6 +242,14 @@ impl Program {
         }
     }
 
+    /// Uploads a `vec2`.
+    pub fn set_vec2(&self, gl: &glow::Context, name: &str, value: [f32; 2]) {
+        if let Some(location) = self.location(gl, name) {
+            // SAFETY: 2 floats, matching the uniform type.
+            unsafe { gl.uniform_2_f32(Some(&location), value[0], value[1]) };
+        }
+    }
+
     /// Uploads a `vec3`.
     pub fn set_vec3(&self, gl: &glow::Context, name: &str, value: Vec3) {
         if let Some(location) = self.location(gl, name) {

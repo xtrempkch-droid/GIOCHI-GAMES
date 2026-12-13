@@ -25,8 +25,11 @@ O jogo tem começo, meio e fim: `INICIAR` no menu, ondas por cota de abates
 dura que a anterior — spawn mais rápido, cubos mais velozes e mais de um por vez
 (1/2/3) —, e isso foi **medido** com um piloto automático, não estimado.
 
-O snapshot da engine em `vendor/` é o **0.3.1** (`cd94ce6`) e é idêntico à
-extração oficial — nenhuma correção local. O plano dos nove
+O snapshot da engine em `vendor/` é a **0.5.4** (tag `v0.5.4`, commit `9eddac0`),
+sincronizada em 03/12/2026 — salto de duas minor (0.3.1 → 0.5.4) que **não exigiu
+uma linha de código no jogo**: os 331 testes passaram à primeira. O único ajuste
+foi no manifesto do `vendor/`, que fixava `glam` 0.29 e `glow` 0.14; o código da
+0.5.4 chama a API do `glam` 0.34. Nenhuma correção local no código da engine. O plano dos nove
 blocos está em [`PROGRESS.md`](PROGRESS.md); ideias fora de escopo, em
 [`IDEAS.md`](IDEAS.md).
 
@@ -235,6 +238,29 @@ Sem `pkg-config` de SDL2, compile o SDL2 do código-fonte:
 ```bash
 cargo build --no-default-features --features sdl2-bundled
 ```
+
+## Rotação e entrada: o que mudou em 13/12/2026
+
+Duas regras da imagem nova chegaram a este jogo:
+
+1. **O toolkit gira; o jogo não.** Desde a imagem `1263fc6` o `libSDL2` apresenta
+   o quadro girado sozinho (painel 720×1280 entregue como janela 1280×720). O
+   aviso da engine que dizia `the picture will be turned` virou mentira e passou
+   a olhar o **modo entregue** — só avisa quando ninguém girou de fato. Medido no
+   X55:
+
+   ```text
+   antes   WARN  the panel reports rotation 90° counter-clockwise (fbcon=Some(3)); ...
+                 so the picture will be turned
+   depois  INFO  the panel reports rotation 90° counter-clockwise; the toolkit
+                 rotated the present and delivers a landscape mode, so the engine draws upright
+   ```
+
+   É **adição local deste vendor** (`vendor/giochi-engine/src/platform/sdl.rs` e
+   o comentário do `rotation.rs`), declarada para não se perder na próxima
+   sincronização — a proposta foi para o GIOCHI-ENGINE-3D.
+
+2. **Uma fonte de entrada: o `Giochi Gamepad`.** Este jogo passou a abrir **só** o nó do contrato quando ele existe (`input_evdev::escolher_fonte`, com teste). Antes abria todos os `event*`; a duplicata era inofensiva porque o estado é `código → nível` (escrever o mesmo valor na mesma chave é idempotente), mas a regra é uma fonte só — e é ela que segura o defeito no dia em que os mapas divergirem. Medido no X55: `controle: fonte é o contrato (Giochi Gamepad)`.
 
 ## Estrutura
 

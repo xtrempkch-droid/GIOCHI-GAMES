@@ -7,6 +7,22 @@
 //! abriria, desenharia e nenhum botão responderia — sem erro nenhum no log. Já
 //! aconteceu aqui.
 //!
+//! ## Um nó só: o `Giochi Gamepad`
+//!
+//! Desde 17/11/2026 o GIOCHI-SYSTEM publica um **controle virtual** chamado
+//! `Giochi Gamepad`, com 17 botões de código fixo e 4 eixos em -32767..32767
+//! (`docs/contrato-de-entrada.md` de lá; a issue `#2` deste repositório é o
+//! pedido). Os nós físicos **continuam existindo** — o virtual é um espelho.
+//!
+//! Ler todos os `event*` passa a entregar **cada apertão duas vezes**: uma do
+//! `gpio-keys-control` e outra do espelho. Medido no X55 com a imagem nova:
+//! `cobrinha: 6 dispositivo(s) de entrada`, e dois deles com o mesmo botão.
+//!
+//! Por isso a escolha é **uma fonte por execução**, e ela é a do contrato:
+//! abrir só os `Giochi Gamepad`. Sem espelho na máquina (imagem antiga, PC,
+//! CI) a leitura volta a ser a de todos os nós, que é o comportamento certo
+//! quando não há duplicata.
+//!
 //! ## Por que uma thread
 //!
 //! `read()` em `/dev/input` **bloqueia**. Ler no laço principal travaria o
@@ -26,11 +42,19 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use giochi_cobrinha_core::entrada::MapaBotoes;
 use giochi_cobrinha_core::Acao;
 
 /// Capacidade da fila. 64 ações é mais do que um dedo humano produz entre dois
 /// quadros a 45 Hz (22 ms).
 pub const CAPACIDADE: usize = 64;
+
+/// Nome do controle virtual que o GIOCHI-SYSTEM publica.
+///
+/// É o contrato: um nó, 17 botões de código fixo, 4 eixos normalizados. Quem lê
+/// evdev cru mira este nome em vez de enumerar o hardware — assim um aparelho
+/// novo entra editando o `buttons.map` de lá, sem tocar neste jogo.
+pub const NOME_CONTRATO: &str = "Giochi Gamepad";
 
 const VAZIO: u8 = 0;
 
@@ -122,7 +146,7 @@ const VALOR_APERTOU: i32 = 1;
 ///
 /// Aperto repetido (`value == 2`) é ignorado: repetição é do kernel e no jogo
 /// ela viraria "virar a direção várias vezes" com um toque só.
-pub fn interpretar(bytes: &[u8]) -> Option<Acao> {
+pub fn interpretar(bytes: &[u8], mapa: &MapaBotoes) -> Option<Acao> {
     if bytes.len() < EVENTO_TAMANHO {
         return None;
     }
@@ -138,7 +162,7 @@ pub fn interpretar(bytes: &[u8]) -> Option<Acao> {
     if valor == VALOR_SOLTOU {
         return None;
     }
-    giochi_cobrinha_core::de_evdev(codigo)
+    mapa.acao(codigo)
 }
 
 /// Quantos dispositivos de entrada foram abertos.
@@ -147,6 +171,10 @@ pub struct Entrada {
     /// Falso quando não há `/dev/input` — o PC, o CI.
     ativa: Arc<AtomicBool>,
     abertos: usize,
+    /// A fonte é o `Giochi Gamepad` (contrato) e não os nós físicos.
+    contrato: bool,
+    /// De onde veio o mapa de botões; `None` = canónico embutido.
+    mapa_de: Option<std::path::PathBuf>,
 }
 
 impl Entrada {
@@ -162,20 +190,34 @@ impl Entrada {
         self.ativa.load(Ordering::Relaxed)
     }
 
-    /// Abre todos os `/dev/input/event*` e sobe uma thread por dispositivo.
+    /// A fonte é o controle virtual do contrato (e não os nós físicos).
+    pub fn contrato(&self) -> bool {
+        self.contrato
+    }
+
+    /// Mapa de botões em vigor: caminho lido, ou `None` para o canónico.
+    pub fn mapa_de(&self) -> Option<&std::path::Path> {
+        self.mapa_de.as_deref()
+    }
+
+    /// Abre os dispositivos de entrada e sobe uma thread por dispositivo.
+    ///
+    /// A fonte é **uma só**: o `Giochi Gamepad` quando existe, senão todos os
+    /// `event*`. Ver o cabeçalho do módulo para o porquê da duplicata.
     pub fn iniciar() -> Self {
         let fila = Arc::new(Fila::nova());
         let ativa = Arc::new(AtomicBool::new(false));
-        let mut abertos = 0;
+        let (mapa, mapa_de) = MapaBotoes::carregar();
+        let mapa = Arc::new(mapa);
 
         let dir = match std::fs::read_dir("/dev/input") {
             Ok(d) => d,
             Err(_) => {
-                return Entrada { fila, ativa, abertos: 0 };
+                return Entrada { fila, ativa, abertos: 0, contrato: false, mapa_de };
             }
         };
 
-        let mut caminhos: Vec<_> = dir
+        let mut candidatos: Vec<(std::path::PathBuf, Option<String>)> = dir
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
@@ -184,29 +226,86 @@ impl Entrada {
                     .map(|n| n.starts_with("event"))
                     .unwrap_or(false)
             })
+            .map(|p| {
+                let nome = nome_do_dispositivo(&p);
+                (p, nome)
+            })
             .collect();
-        caminhos.sort();
+        candidatos.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for caminho in caminhos {
+        let (escolhidos, contrato) = escolher_fonte(&candidatos);
+        let mut abertos = 0;
+
+        for caminho in escolhidos {
             let arquivo = match std::fs::File::open(&caminho) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
             let fila = Arc::clone(&fila);
             let ativa = Arc::clone(&ativa);
+            let mapa = Arc::clone(&mapa);
             let nome = caminho.file_name().unwrap_or_default().to_string_lossy().to_string();
             // `Builder` sem nome: a thread morre junto com o processo.
             let _ = std::thread::Builder::new()
                 .name(format!("evdev-{nome}"))
-                .spawn(move || ler_dispositivo(arquivo, fila, ativa));
+                .spawn(move || ler_dispositivo(arquivo, fila, ativa, mapa));
             abertos += 1;
         }
 
-        Entrada { fila, ativa, abertos }
+        Entrada { fila, ativa, abertos, contrato, mapa_de }
     }
 }
 
-fn ler_dispositivo(mut arquivo: std::fs::File, fila: Arc<Fila>, ativa: Arc<AtomicBool>) {
+/// Nome do dispositivo de entrada, lido do sysfs.
+///
+/// `/sys/class/input/eventN/device/name` é o mesmo dado que o ioctl
+/// `EVIOCGNAME` devolve, sem `unsafe` e sem abrir o device — e este código não
+/// tem nenhum `unsafe`, o que vale mais do que a economia de uma leitura.
+fn nome_do_dispositivo(caminho: &std::path::Path) -> Option<String> {
+    let arquivo = caminho.file_name()?.to_str()?;
+    let sys = format!("/sys/class/input/{arquivo}/device/name");
+    let bruto = std::fs::read_to_string(sys).ok()?;
+    let nome = bruto.trim_end_matches('\n');
+    if nome.is_empty() {
+        None
+    } else {
+        Some(nome.to_string())
+    }
+}
+
+/// Quais caminhos abrir, e se a fonte é o contrato.
+///
+/// Existindo um `Giochi Gamepad`, ele é a **única** fonte: os nós físicos que o
+/// alimentam continuam a emitir os mesmos códigos, e somar os dois dobra cada
+/// apertão. Não existindo (imagem anterior a 17/11/2026, PC, CI), abrem-se todos
+/// como antes — sem espelho não há duplicata a evitar.
+///
+/// **Um só, mesmo havendo repetidos.** Se o daemon reiniciar sem o nó antigo
+/// desaparecer, ou se outro processo criar um device com o mesmo nome, dois
+/// nós de contrato voltariam a duplicar cada apertão — que é exactamente o
+/// defeito que esta função existe para evitar. Medido com um injetor uinput
+/// a criar um segundo `Giochi Gamepad`: o primeiro já bastava.
+fn escolher_fonte(
+    dispositivos: &[(std::path::PathBuf, Option<String>)],
+) -> (Vec<std::path::PathBuf>, bool) {
+    if let Some((caminho, _)) = dispositivos
+        .iter()
+        .find(|(_, nome)| nome.as_deref() == Some(NOME_CONTRATO))
+    {
+        return (vec![caminho.clone()], true);
+    }
+    (
+        dispositivos.iter().map(|(caminho, _)| caminho.clone()).collect(),
+        false,
+    )
+}
+
+fn ler_dispositivo(
+    mut arquivo: std::fs::File,
+    fila: Arc<Fila>,
+    ativa: Arc<AtomicBool>,
+    mapa: Arc<MapaBotoes>,
+) {
     use std::io::Read;
     let mut buffer = [0u8; EVENTO_TAMANHO * 16];
     loop {
@@ -215,7 +314,7 @@ fn ler_dispositivo(mut arquivo: std::fs::File, fila: Arc<Fila>, ativa: Arc<Atomi
             Ok(n) => {
                 ativa.store(true, Ordering::Relaxed);
                 for pedaco in buffer[..n].chunks_exact(EVENTO_TAMANHO) {
-                    if let Some(acao) = interpretar(pedaco) {
+                    if let Some(acao) = interpretar(pedaco, &mapa) {
                         fila.empurrar(acao);
                     }
                 }
@@ -244,7 +343,7 @@ mod testes {
     #[test]
     fn aperto_de_direcional_vira_acao() {
         let b = evento(EV_KEY, 544, 1); // BTN_DPAD_UP
-        assert_eq!(interpretar(&b), Some(Acao::Dir(Direcao::Cima)));
+        assert_eq!(interpretar(&b, &MapaBotoes::default()), Some(Acao::Dir(Direcao::Cima)));
     }
 
     #[test]
@@ -252,25 +351,25 @@ mod testes {
         // Se soltar gerasse ação, o jogo receberia cada botão duas vezes e as
         // viradas sairiam dobradas — sintoma que ninguém associaria a isto.
         let b = evento(EV_KEY, 544, 0);
-        assert_eq!(interpretar(&b), None);
+        assert_eq!(interpretar(&b, &MapaBotoes::default()), None);
     }
 
     #[test]
     fn repeticao_do_kernel_e_ignorada() {
         let b = evento(EV_KEY, 546, 2); // valor 2 = autorepeat
-        assert_eq!(interpretar(&b), None);
+        assert_eq!(interpretar(&b, &MapaBotoes::default()), None);
     }
 
     #[test]
     fn evento_que_nao_e_tecla_e_ignorado() {
         let b = evento(0x03, 0, 5); // EV_ABS
-        assert_eq!(interpretar(&b), None);
+        assert_eq!(interpretar(&b, &MapaBotoes::default()), None);
     }
 
     #[test]
     fn buffer_curto_nao_estoura() {
-        assert_eq!(interpretar(&[0u8; 10]), None);
-        assert_eq!(interpretar(&[]), None);
+        assert_eq!(interpretar(&[0u8; 10], &MapaBotoes::default()), None);
+        assert_eq!(interpretar(&[], &MapaBotoes::default()), None);
     }
 
     #[test]
@@ -346,5 +445,102 @@ mod testes {
         }
         t.join().unwrap();
         assert_eq!(recebidas, 10_000);
+    }
+
+    /// Um dispositivo qualquer, com o nome que o sysfs daria.
+    fn dispositivo(n: u8, nome: &str) -> (std::path::PathBuf, Option<String>) {
+        (
+            std::path::PathBuf::from(format!("/dev/input/event{n}")),
+            Some(nome.to_string()),
+        )
+    }
+
+    #[test]
+    fn com_o_contrato_presente_so_ele_e_lido() {
+        // O defeito que este teste prende: o espelho `Giochi Gamepad` e o
+        // `gpio-keys-control` que o alimenta emitem os **mesmos** códigos, então
+        // ler os dois entrega cada apertão duas vezes. Medido no X55 com a
+        // imagem nova: 6 dispositivos abertos e dois com o mesmo botão.
+        let lista = vec![
+            dispositivo(0, "rk805 pwrkey"),
+            dispositivo(3, "gpio-keys-control"),
+            dispositivo(5, NOME_CONTRATO),
+            dispositivo(4, "gpio-keys-vol"),
+        ];
+        let (escolhidos, contrato) = escolher_fonte(&lista);
+        assert!(contrato, "a fonte tinha de ser o contrato");
+        assert_eq!(
+            escolhidos,
+            vec![std::path::PathBuf::from("/dev/input/event5")],
+            "só o device do contrato pode ser aberto"
+        );
+    }
+
+    #[test]
+    fn sem_o_contrato_abre_todos_como_antes() {
+        // Imagem anterior a 17/11/2026, PC e CI não têm o espelho. Aí ler todos
+        // é o certo: não há duplicata a evitar, e é o que faz os botões
+        // funcionarem no R35S cujo driver cria um nó só, sem daemon.
+        let lista = vec![
+            dispositivo(0, "rk805 pwrkey"),
+            dispositivo(3, "gpio-keys-control"),
+        ];
+        let (escolhidos, contrato) = escolher_fonte(&lista);
+        assert!(!contrato);
+        assert_eq!(escolhidos.len(), 2);
+    }
+
+    /// Um evento cru de `EV_KEY`.
+    fn tecla(codigo: u16) -> [u8; EVENTO_TAMANHO] {
+        evento(EV_KEY, codigo, VALOR_APERTOU)
+    }
+
+    #[test]
+    fn o_mapa_do_aparelho_chega_ao_evento_cru() {
+        // O caminho completo: bytes do kernel → `interpretar` → `Acao`, com o
+        // mapa que o sistema publica. O teste é aqui e não só no núcleo porque
+        // era esta ligação que faltava: o `de_evdev` já existia e estava errado
+        // para o layout do aparelho.
+        let mapa = MapaBotoes::de_texto("a = BTN_EAST\nb = BTN_SOUTH\n");
+        assert_eq!(interpretar(&tecla(305), &mapa), Some(Acao::Confirmar), "a");
+        assert_eq!(interpretar(&tecla(304), &mapa), Some(Acao::Sair), "b");
+        // Um código fora do mapa continua ignorado.
+        assert_eq!(interpretar(&tecla(316), &mapa), None, "home não é ação");
+    }
+
+    #[test]
+    fn com_o_mapa_invertido_o_evento_segue_o_mapa() {
+        // Prova que o código não decide sozinho: o mesmo byte dá ações opostas.
+        let canonico = MapaBotoes::default();
+        let trocado = MapaBotoes::de_texto("a = BTN_SOUTH\nb = BTN_EAST\n");
+        assert_eq!(interpretar(&tecla(304), &canonico), Some(Acao::Sair));
+        assert_eq!(interpretar(&tecla(304), &trocado), Some(Acao::Confirmar));
+    }
+
+    #[test]
+    fn dois_nos_com_o_nome_do_contrato_abrem_so_um() {
+        // O daemon pode reiniciar sem o nó antigo desaparecer, e um injetor
+        // uinput cria um segundo device com o mesmo nome. Abrir os dois volta a
+        // duplicar cada apertão — o defeito que a função existe para evitar.
+        // Medido no R35S com `/tmp/injetor`: um `Giochi Gamepad` a mais.
+        let lista = vec![
+            dispositivo(2, "r36s_Gamepad"),
+            dispositivo(3, NOME_CONTRATO),
+            dispositivo(7, NOME_CONTRATO),
+        ];
+        let (escolhidos, contrato) = escolher_fonte(&lista);
+        assert!(contrato);
+        assert_eq!(
+            escolhidos,
+            vec![std::path::PathBuf::from("/dev/input/event3")],
+            "só o primeiro nó do contrato pode ser aberto"
+        );
+    }
+
+    #[test]
+    fn sem_dispositivo_nenhum_a_fonte_e_vazia() {
+        let (escolhidos, contrato) = escolher_fonte(&[]);
+        assert!(escolhidos.is_empty());
+        assert!(!contrato);
     }
 }

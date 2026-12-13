@@ -62,8 +62,9 @@ fn ensure_image_subsystem() {
 /// A GL texture owned by a [`RenderContext3D`](super::RenderContext3D).
 ///
 /// Delete it through the renderer, never directly: the texture belongs to the GL
-/// context, and a caller that drops this value without [`RenderContext3D::destroy_texture`]
-/// leaks it exactly as it would a mesh.
+/// context, and a caller that drops this value without
+/// [`RenderContext3D::destroy_texture`](super::RenderContext3D::destroy_texture) leaks it
+/// exactly as it would a mesh.
 pub struct Texture3D {
     handle: glow::Texture,
     width: u32,
@@ -145,9 +146,10 @@ impl Texture3D {
 
     /// [`Texture3D::from_rgba8`] com a geração de mipmap **explícita**.
     ///
-    /// Acréscimo **deste recorte** (não existe na engine de origem), pela mesma
-    /// razão do `BuiltinShader::TexturedInstanced`: há um caso em que o mipmap da
-    /// 0.4.0 atrapalha.
+    /// Acréscimo **deste recorte** (não existe na engine de origem; continua
+    /// ausente na `v0.5.4`), pela mesma razão do
+    /// `BuiltinShader::TexturedInstanced`: há um caso em que o mipmap da engine
+    /// atrapalha.
     ///
     /// Mipmap é ganho em superfície — o asfalto visto de raspa para de tremer ao
     /// longe — e prejuízo em **atlas de sprites**: cada célula é vizinha de outra

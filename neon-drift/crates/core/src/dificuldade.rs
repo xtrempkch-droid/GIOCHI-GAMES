@@ -29,6 +29,8 @@
 
 use std::fmt;
 
+use crate::i18n::{texto, Chave, Idioma};
+
 /// Quão difícil é a corrida.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Dificuldade {
@@ -65,23 +67,29 @@ impl Dificuldade {
     }
 
     /// Nome desenhado na tela.
-    pub fn nome(self) -> &'static str {
-        match self {
-            Dificuldade::Facil => "FACIL",
-            Dificuldade::Normal => "NORMAL",
-            Dificuldade::Dificil => "DIFICIL",
-            Dificuldade::Desafiante => "DESAFIANTE",
-        }
+    ///
+    /// O texto vem do catálogo ([`crate::i18n`]), não de um literal aqui: é o
+    /// que permite ao menu trocar de língua sem que o nome da dificuldade seja
+    /// o único rótulo preso no português.
+    pub fn nome(self, idioma: Idioma) -> &'static str {
+        let chave = match self {
+            Dificuldade::Facil => Chave::DifFacil,
+            Dificuldade::Normal => Chave::DifNormal,
+            Dificuldade::Dificil => Chave::DifDificil,
+            Dificuldade::Desafiante => Chave::DifDesafiante,
+        };
+        texto(idioma, chave)
     }
 
     /// Uma linha dizendo o que muda, para o menu não ser só um rótulo.
-    pub fn descricao(self) -> &'static str {
-        match self {
-            Dificuldade::Facil => "adversarios 12% mais lentos",
-            Dificuldade::Normal => "a corrida balanceada",
-            Dificuldade::Dificil => "adversarios 8% mais rapidos",
-            Dificuldade::Desafiante => "adversarios 10% mais rapidos e voce 5% mais lento",
-        }
+    pub fn descricao(self, idioma: Idioma) -> &'static str {
+        let chave = match self {
+            Dificuldade::Facil => Chave::DifFacilDica,
+            Dificuldade::Normal => Chave::DifNormalDica,
+            Dificuldade::Dificil => Chave::DifDificilDica,
+            Dificuldade::Desafiante => Chave::DifDesafianteDica,
+        };
+        texto(idioma, chave)
     }
 
     /// Multiplicador da velocidade dos adversários.
@@ -142,6 +150,22 @@ mod testes {
     use super::*;
 
     #[test]
+    fn o_nome_e_a_dica_vem_do_catalogo() {
+        // O modo é o mesmo; o texto muda com a língua. Se alguém voltar a pôr
+        // um literal em `nome`/`descricao`, este teste quebra em inglês.
+        assert_eq!(Dificuldade::Facil.nome(Idioma::PtBr), "FACIL");
+        assert_eq!(Dificuldade::Facil.nome(Idioma::En), "EASY");
+        assert_eq!(Dificuldade::Desafiante.nome(Idioma::En), "CHALLENGER");
+        assert_ne!(
+            Dificuldade::Normal.descricao(Idioma::PtBr),
+            Dificuldade::Normal.descricao(Idioma::En)
+        );
+        // A regra de jogo não depende do idioma: os fatores são os mesmos.
+        assert_eq!(Dificuldade::Facil.fator_ia(), 0.88);
+        assert_eq!(Dificuldade::Facil.fator_jogador(), 1.0);
+    }
+
+    #[test]
     fn o_normal_e_a_corrida_que_ja_existia() {
         // A regressão que este teste trava: nenhum modo novo pode mudar a
         // corrida medida nas rodadas anteriores em silêncio.
@@ -158,7 +182,7 @@ mod testes {
             assert!(
                 valores[i] > valores[i - 1],
                 "{} não é mais difícil que o anterior: {:?}",
-                Dificuldade::todos()[i].nome(),
+                Dificuldade::todos()[i].nome(Idioma::PtBr),
                 valores
             );
         }
@@ -174,7 +198,7 @@ mod testes {
         assert!((1.0 - d.fator_jogador() - 0.05).abs() < 1e-6);
         // E só ele: os outros três mantêm o carro do jogador como está.
         for outra in [Dificuldade::Facil, Dificuldade::Normal, Dificuldade::Dificil] {
-            assert_eq!(outra.fator_jogador(), 1.0, "{}", outra.nome());
+            assert_eq!(outra.fator_jogador(), 1.0, "{}", outra.nome(Idioma::PtBr));
         }
     }
 
@@ -203,7 +227,7 @@ mod testes {
 
     #[test]
     fn cada_modo_tem_nome_e_descricao_proprios() {
-        let descricoes: Vec<&str> = Dificuldade::todos().iter().map(|d| d.descricao()).collect();
+        let descricoes: Vec<&str> = Dificuldade::todos().iter().map(|d| d.descricao(Idioma::PtBr)).collect();
         for i in 0..descricoes.len() {
             for j in (i + 1)..descricoes.len() {
                 assert_ne!(descricoes[i], descricoes[j]);

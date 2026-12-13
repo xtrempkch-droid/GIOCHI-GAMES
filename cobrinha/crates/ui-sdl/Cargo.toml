@@ -24,8 +24,11 @@ hot_reload = ["giochi-engine/hot_reload", "giochi-engine-3d/hot_reload"]
 giochi-cobrinha-core = { path = "../core" }
 giochi-engine = { path = "../../vendor/giochi-engine", default-features = false, features = ["sdl2-system", "profiling"] }
 giochi-engine-3d = { path = "../../vendor/giochi-engine-3d", default-features = false, features = ["sdl2-system", "profiling"] }
-# Mesma versão que a engine usa (0.32.3), então não há duas copias de egui.
-egui = { version = "0.32.3", optional = true }
+# Mesma versão que a engine usa na `v0.5.4` (0.33.3), então não há duas cópias
+# de egui. Com a 0.32.3 aqui, a `v0.5.4` trouxe 0.33.3 e o compilador passou a
+# acusar "expected `ecolor::color32::Color32`, found `Color32`" — os dois tipos
+# chamam-se igual e vêm de crates diferentes.
+egui = { version = "0.33.3", optional = true }
 sdl2 = { version = "0.38", default-features = false }
 # `libc` já vinha transitivamente pelo `sdl2`, então declarar não baixa nada.
 # Serve para uma linha só: restaurar o `SIGPIPE` padrão (ver `main.rs`).

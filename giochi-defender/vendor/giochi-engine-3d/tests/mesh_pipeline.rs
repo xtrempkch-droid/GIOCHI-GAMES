@@ -311,6 +311,106 @@ fn the_no_vao_fallback_draws_the_same_pixels() {
     );
 }
 
+#[test]
+fn a_mesh_outside_the_frustum_is_culled_before_the_draw() {
+    let size = 48;
+    let Some((_guard, _platform, window, mut render)) = headless(size) else {
+        eprintln!("skipped: no OpenGL ES driver available");
+        return;
+    };
+
+    let mesh = render.create_cube_mesh(2.0).expect("cube mesh");
+    let shader = render
+        .create_builtin_shader(BuiltinShader::Flat)
+        .expect("flat shader");
+    let camera = Camera3D::new().with_aspect(1.0);
+
+    render.set_clear_color(BACKGROUND);
+    render.begin_frame(&window);
+
+    // +Z is behind the default camera. The CPU must discard the draw, not merely let
+    // the GPU clip it: that is what the counter proves.
+    let behind = Transform3D::from_translation(Vec3::new(0.0, 0.0, 5.0));
+    let drew = render
+        .draw_mesh_colored(mesh, shader, &behind, &camera, FOREGROUND)
+        .expect("draw");
+    assert!(drew, "a culled draw still resolves both handles");
+    assert_eq!(render.frame_culled_draws(), 1);
+    assert_eq!(lit_pixels(&render, size, size), 0);
+
+    // With culling off the same geometry is still invisible, because the GPU clips it;
+    // the difference is that the draw call reached the driver.
+    render.set_frustum_culling(false);
+    render.begin_frame(&window);
+    render
+        .draw_mesh_colored(mesh, shader, &behind, &camera, FOREGROUND)
+        .expect("draw");
+    assert_eq!(render.frame_culled_draws(), 0);
+    assert_eq!(lit_pixels(&render, size, size), 0);
+
+    render.destroy_mesh(mesh);
+    render.destroy_shader(shader);
+}
+
+#[test]
+fn a_visible_mesh_is_not_culled() {
+    let size = 48;
+    let Some((_guard, _platform, window, mut render)) = headless(size) else {
+        eprintln!("skipped: no OpenGL ES driver available");
+        return;
+    };
+
+    let mesh = render.create_cube_mesh(2.0).expect("cube mesh");
+    let shader = render
+        .create_builtin_shader(BuiltinShader::Flat)
+        .expect("flat shader");
+    let camera = Camera3D::new().with_aspect(1.0);
+
+    render.set_clear_color(BACKGROUND);
+    render.begin_frame(&window);
+    let model = Transform3D::from_translation(Vec3::new(0.0, 0.0, -5.0));
+    render
+        .draw_mesh_colored(mesh, shader, &model, &camera, FOREGROUND)
+        .expect("draw");
+
+    assert_eq!(render.frame_culled_draws(), 0);
+    assert!(lit_pixels(&render, size, size) > 100);
+
+    render.destroy_mesh(mesh);
+    render.destroy_shader(shader);
+}
+
+#[test]
+fn instanced_draws_cull_per_instance() {
+    let size = 64;
+    let Some((_guard, _platform, window, mut render)) = headless(size) else {
+        eprintln!("skipped: no OpenGL ES driver available");
+        return;
+    };
+
+    let mesh = render.create_cube_mesh(2.0).expect("cube mesh");
+    let shader = render
+        .create_builtin_shader(BuiltinShader::Instanced)
+        .expect("instanced shader");
+    let camera = Camera3D::new().with_aspect(1.0);
+
+    let in_front = Transform3D::from_translation(Vec3::new(0.0, 0.0, -5.0)).matrix();
+    let behind = Transform3D::from_translation(Vec3::new(0.0, 0.0, 5.0)).matrix();
+
+    render.set_clear_color(BACKGROUND);
+    render.begin_frame(&window);
+    let calls = render
+        .draw_instanced(mesh, shader, &[in_front, behind], &camera, FOREGROUND)
+        .expect("instanced draw");
+
+    // One instance was behind the eye and must never reach the instance buffer.
+    assert_eq!(render.frame_culled_instances(), 1);
+    assert_eq!(calls, 1, "only the visible instance is drawn");
+
+    render.destroy_mesh(mesh);
+    render.destroy_shader(shader);
+}
+
 /// Draws the standard cube and returns `(uses_vao, ())`.
 fn draw_cube_and_capture(render: &mut RenderContext3D, window: &Window, size: u32) -> bool {
     let mesh = render.create_cube_mesh(2.0).expect("cube mesh");

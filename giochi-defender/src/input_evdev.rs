@@ -318,8 +318,19 @@ impl EvdevInput {
                 .collect();
             caminhos.sort();
 
-            for caminho in caminhos {
-                if let Some(nome) = nome_do_dispositivo(&caminho) {
+            let candidatos: Vec<(PathBuf, Option<String>)> = caminhos
+                .into_iter()
+                .map(|caminho| {
+                    let nome = nome_do_dispositivo(&caminho);
+                    (caminho, nome)
+                })
+                .collect();
+            let (escolhidos, contrato) = escolher_fonte(&candidatos);
+            if contrato {
+                log::info!("controle: fonte é o contrato (`{NOME_DO_CONTRATO}`)");
+            }
+            for (caminho, nome) in escolhidos {
+                if let Some(nome) = nome {
                     nomes.push(nome);
                 }
                 if let Some(thread) = spawn_leitor(caminho, tx.clone()) {
@@ -440,6 +451,37 @@ impl EvdevInput {
     pub fn controles(&self) -> Controles {
         self.atual
     }
+}
+
+/// Nome do controle virtual publicado pelo GIOCHI-SYSTEM (issue #2).
+pub const NOME_DO_CONTRATO: &str = "Giochi Gamepad";
+
+/// Quais nós abrir — e se a fonte é o contrato.
+///
+/// Com o `Giochi Gamepad` presente ele é a **única** fonte: os nós físicos que o
+/// alimentam continuam a emitir os mesmos códigos, e abrir os dois entrega cada
+/// apertão duas vezes.
+///
+/// Neste jogo a duplicata é **inofensiva por construção** — o estado é um mapa
+/// `código → nível` e um evento repetido escreve o mesmo valor na mesma chave.
+/// A filtragem entra assim mesmo porque a regra do contrato é uma fonte só, e
+/// porque o que salva hoje (o modelo de consumo) não salva no dia em que o mapa
+/// do virtual divergir do físico: aí os dois acendem ações contraditórias, que
+/// é o defeito da issue #1 por outra porta.
+///
+/// Sem contrato (imagem anterior a 17/11/2026, PC, CI) abrem-se todos: sem
+/// espelho não há duplicata a evitar. Um só, mesmo havendo repetidos — dois nós
+/// com o mesmo nome são o daemon reiniciando, não dois controles.
+fn escolher_fonte(
+    candidatos: &[(PathBuf, Option<String>)],
+) -> (Vec<(PathBuf, Option<String>)>, bool) {
+    if let Some(escolhido) = candidatos
+        .iter()
+        .find(|(_, nome)| nome.as_deref() == Some(NOME_DO_CONTRATO))
+    {
+        return (vec![escolhido.clone()], true);
+    }
+    (candidatos.to_vec(), false)
 }
 
 /// Nome legível do dispositivo, de `/sys/class/input/eventN/device/name`.
@@ -676,6 +718,52 @@ axis_x_max = 1023
         assert!(segurando.cima, "o nível tem de continuar");
         assert!(!segurando.cima_apertou, "segurar não é apertar de novo");
         assert!(!segurando.confirmar_apertou);
+    }
+
+    /// O contrato é uma fonte só: achando o `Giochi Gamepad`, os físicos ficam
+    /// de fora. Sem ele, todos abrem. Os caminhos são de mentira — a função é
+    /// pura de propósito, para não depender do `/dev` de quem roda o teste.
+    #[test]
+    fn o_contrato_e_a_unica_fonte_quando_existe() {
+        let fisico_a = PathBuf::from("/dev/input/event3");
+        let fisico_b = PathBuf::from("/dev/input/event4");
+        let virtual_ = PathBuf::from("/dev/input/event9");
+        let cand = |caminho: &str, nome: Option<&str>| {
+            (PathBuf::from(caminho), nome.map(str::to_string))
+        };
+
+        let sem_contrato = vec![
+            cand("/dev/input/event3", Some("r36s_Gamepad")),
+            cand("/dev/input/event4", Some("gpio-keys-vol")),
+        ];
+        let (escolhidos, contrato) = escolher_fonte(&sem_contrato);
+        assert!(!contrato, "sem contrato a fonte não é o contrato");
+        assert_eq!(escolhidos.len(), 2, "sem espelho, abrem-se todos");
+
+        let com_contrato = vec![
+            cand("/dev/input/event3", Some("r36s_Gamepad")),
+            cand("/dev/input/event9", Some(NOME_DO_CONTRATO)),
+            cand("/dev/input/event4", Some("gpio-keys-vol")),
+        ];
+        let (escolhidos, contrato) = escolher_fonte(&com_contrato);
+        assert!(contrato);
+        assert_eq!(escolhidos.len(), 1, "o virtual e os físicos duplicam tudo");
+        assert_eq!(escolhidos[0].0, virtual_);
+        assert!(
+            !escolhidos.iter().any(|(c, _)| *c == fisico_a || *c == fisico_b),
+            "nó físico não pode ser lido junto com o contrato"
+        );
+    }
+
+    /// Dois nós com o mesmo nome são o daemon reiniciando, não dois controles.
+    #[test]
+    fn contrato_repetido_abre_um_so() {
+        let cand = |caminho: &str| {
+            (PathBuf::from(caminho), Some(NOME_DO_CONTRATO.to_string()))
+        };
+        let (escolhidos, contrato) = escolher_fonte(&[cand("/dev/input/event9"), cand("/dev/input/event10")]);
+        assert!(contrato);
+        assert_eq!(escolhidos.len(), 1);
     }
 
     /// O `ativo()` decide **quem manda**. Ele não pode responder "sim" só porque

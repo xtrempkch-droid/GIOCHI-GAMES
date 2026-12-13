@@ -1,6 +1,6 @@
 //! `giochi-net` — camada de rede P2P do GIOCHI-ENGINE-3D.
 //!
-//! Especificação: `Relatório consultor externo.txt`, relatório 2 (§Arquitetura,
+//! Especificação: `docs/relatorios/consultor-externo.txt`, relatório 2 (§Arquitetura,
 //! §Protocolo, §Interest Management).
 //!
 //! ## Princípios que este crate segue, e por quê
@@ -58,11 +58,13 @@ pub use wire::{ErroLeitura, Mensagem, ResumoJogador, SnapshotInimigo};
 /// Mudar o layout de um `enum` em [`wire`] exige subir isto. Um cliente antigo
 /// falando com host novo produziria leitura deslocada — pior que recusar.
 ///
-/// Histórico:
-/// - **1** — layout inicial.
-/// - **2** — `Inimigos` carrega `x`/`z` como `f32` (eram centímetros `u16` sem
-///   sinal, o que colapsava toda coordenada negativa em zero) e `hp` como `u16`
-///   (era só o byte baixo). O snapshot passou de 9 para 14 bytes por inimigo.
+/// | Versão | Mudança |
+/// |---|---|
+/// | 1 | primeira: posição do inimigo quantizada em centímetros `u16`, `hp` em um byte |
+/// | 2 | posição em `f32` e `hp` em `u16` — 14 bytes por inimigo em vez de 9 |
+///
+/// A 1 descartava o sinal da posição (num mundo centrado na origem metade do mapa
+/// colapsava em `x = 0`) e perdia os 8 bits altos de `hp`. Ver `docs/TRANSFERENCIA.md` §3.1.
 pub const VERSAO_PROTOCOLO: u16 = 2;
 
 /// Tamanho máximo de um datagrama que este crate aceita.

@@ -120,8 +120,16 @@ impl Relogio {
         if dormir <= 0.0 {
             // Chegou tarde: reancora no futuro imediato em vez de acumular
             // dívida, que faria o laço tentar "recuperar" quadros perdidos.
+            //
+            // E **não dorme**: já está atrasado, dormir mais só acrescenta
+            // espera a um quadro que estourou o orçamento. Era o que fazia
+            // (`dormir = self.intervalo`), e custava **13,3 ms por quadro em
+            // todo quadro que passasse do teto** — medido no R35S: o laço
+            // fechava em `cpu + swap + 13,95 ms`, e o "resto" era exatamente
+            // esse intervalo. Com 52 desenhos isso era 31,8 ms de quadro
+            // (31 fps) onde o trabalho real era 18,4 ms (54 fps).
             self.prazo = agora_segundos + self.intervalo;
-            dormir = self.intervalo;
+            dormir = 0.0;
         } else {
             // Avança um intervalo, mas **nunca** mais que dois à frente do
             // agora: um chamador que chega mais rápido que o teto (o CI, um
@@ -232,6 +240,46 @@ mod testes {
             r.intervalo()
         );
         assert!(maior > r.intervalo(), "o teto de 75 Hz não segurou nada");
+    }
+
+    #[test]
+    fn quadro_atrasado_nao_dorme() {
+        // O defeito que este teste trava: quando o quadro já estourou o
+        // orçamento, `avancar` devolvia `dormir = intervalo` e o laço dormia
+        // **13,3 ms a mais** em cima de um quadro que já estava fora do prazo.
+        // Medido no R35S: `frame = cpu + swap + 13,95 ms`, ou seja 31,8 ms onde
+        // o trabalho real era 18,4 ms.
+        let mut r = Relogio::novo();
+        // Um quadro de aquecimento: no primeiro `avancar` o prazo ainda não
+        // existe, e dormir uma vez antes de começar é o esperado.
+        r.avancar(0.0);
+        // 30 ms por quadro: quase o dobro do intervalo de 13,3 ms.
+        let mut dormiu = 0.0f64;
+        for i in 1..=60 {
+            let p = r.avancar(i as f64 * 0.030);
+            dormiu += p.dormir.as_secs_f64();
+            assert_eq!(
+                p.dormir,
+                Duration::ZERO,
+                "quadro {i} já atrasado e o relógio mandou dormir {:?}",
+                p.dormir
+            );
+        }
+        assert_eq!(dormiu, 0.0);
+    }
+
+    #[test]
+    fn quadro_no_ritmo_dorme_so_o_que_sobra() {
+        // O contrário do teste acima: quem está **adiantado** continua sendo
+        // segurado pelo teto. Senão a correção passaria a rodar a 1000 Hz.
+        let mut r = Relogio::novo();
+        r.avancar(0.0);
+        let p = r.avancar(0.0005);
+        assert!(
+            p.dormir.as_secs_f64() > 0.9 * r.intervalo(),
+            "adiantado tem de esperar quase um intervalo, veio {:?}",
+            p.dormir
+        );
     }
 
     #[test]

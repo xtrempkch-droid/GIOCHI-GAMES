@@ -1,0 +1,40 @@
+[package]
+name = "giochi-testa-botoes"
+description = "Mostra na tela do aparelho qual botão está a ser premido (GIOCHI-ENGINE 3D)"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.86"
+license = "MIT"
+
+[[bin]]
+name = "giochi-testa-botoes"
+path = "src/main.rs"
+
+# A cópia da engine (vendor/) tem o workspace dela; sem o `exclude` o Cargo
+# tentaria incluí-la neste workspace e recusaria os dois manifestos.
+[workspace]
+exclude = ["vendor"]
+
+[features]
+default = ["sdl2-system"]
+# É o caminho do aparelho: o SDL2 vem da imagem (Buildroot, com KMSDRM) e não
+# há uma segunda cópia compilada para o binário arrastar.
+sdl2-system = ["giochi-engine/sdl2-system", "giochi-engine-3d/sdl2-system"]
+# Compila o SDL2 do código-fonte. Só para um host sem libsdl2-dev.
+sdl2-bundled = ["giochi-engine/sdl2-bundled", "giochi-engine-3d/sdl2-bundled"]
+
+[dependencies]
+giochi-engine = { path = "vendor/giochi-engine", version = "0.5.1", default-features = false }
+giochi-engine-3d = { path = "vendor/giochi-engine-3d", version = "0.5.1", default-features = false }
+# `Event` do SDL (saída da janela) e o modo do display. Não pede `render`/`ttf`.
+sdl2 = { version = "0.38", default-features = false }
+# Uma linha só: instalar o tratador de sinal que fecha o log. Já vem pelo `sdl2`,
+# então declarar não baixa nada.
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

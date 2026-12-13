@@ -361,6 +361,93 @@ mod testes {
             "chegou a {chegada:.1} m/s e passou no ápice a {apice:.1} m/s: quase não freou"
         );
     }
+
+    #[test]
+    fn o_carro_nunca_afunda_no_chao() {
+        // A promessa que o A5 pede ("não cai do chão") só vale se for medida a
+        // cada passo, e nos mapas com relevo e rampa — que é onde a altura do
+        // carro e a da pista são calculadas por caminhos diferentes (o carro é
+        // integrado no ar; a pista é amostrada). Se os dois divergirem num
+        // quadro só, o carro aparece enterrado, e um teste que só olha o fim da
+        // volta não vê.
+        use crate::mapa::{BOAVISTA, CIRCUITO, SALAR};
+        let dt = 1.0 / crate::relogio::ALVO_FPS as f32;
+        for mapa in [&BOAVISTA, &CIRCUITO, &SALAR] {
+            let mut corrida = Corrida::com_mapa(mapa);
+            corrida.comecar();
+            corrida.contagem = 0.0;
+            let passos = (6.0 / dt) as usize;
+            for i in 0..passos {
+                let entrada = entrada(&corrida);
+                corrida.passo(&entrada, dt);
+                let solo = corrida.pista.altura_em(corrida.carro.s);
+                // 5 mm de tolerância: as duas alturas vêm de aritmética `f32`
+                // com origens diferentes, e o que se procura é o afundamento de
+                // metros, não o último bit.
+                assert!(
+                    corrida.carro.altura + 0.005 >= solo,
+                    "{}: passo {i} — carro a {:.3} m, chão a {:.3} m (s={:.1}, no_ar={})",
+                    corrida.mapa.nome,
+                    corrida.carro.altura,
+                    solo,
+                    corrida.carro.s,
+                    corrida.carro.no_ar
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn o_carro_nao_atravessa_a_mureta() {
+        // "Não atravessa barreiras" com o carro apontado para a parede de
+        // propósito, que é o caso que o piloto não exercita: ele contorna.
+        //
+        // A garantia do modelo é ser **posto de volta** no limite a cada passo,
+        // não que a curva de nível `meia_largura + 2,2` seja uma curva suave: no
+        // interior de uma curva, um ponto da borda medida em `s` pode ficar
+        // mais perto de outro `s` onde a pista é mais estreita. Medido neste
+        // teste, 20 s empurrando para a direita: o pior excesso é 0,47 m, e ele
+        // não cresce — o passo seguinte recoloca. O teto de 0,5 m é essa margem
+        // geométrica, e não folga para atravessar: atravessar seria o excesso
+        // crescer sem limite.
+        use crate::carro::Entrada;
+        use crate::mapa::AVENIDA;
+        let dt = 1.0 / crate::relogio::ALVO_FPS as f32;
+        let mut corrida = Corrida::com_mapa(&AVENIDA);
+        corrida.comecar();
+        corrida.contagem = 0.0;
+        let para_direita = Entrada {
+            acelerar: 1.0,
+            virar: 1.0,
+            ..Entrada::PARADA
+        };
+        let mut pior_excesso: f32 = 0.0;
+        let mut fora_maximo: f32 = 0.0;
+        let mut impacto_maximo: f32 = 0.0;
+        for i in 0..(20.0 / dt) as usize {
+            corrida.passo(&para_direita, dt);
+            let local = corrida.pista.localizar(corrida.carro.pos, None);
+            let excesso = local.distancia - (corrida.pista.meia_largura_em(local.s) + 2.2);
+            pior_excesso = pior_excesso.max(excesso);
+            fora_maximo = fora_maximo.max(corrida.carro.fora);
+            impacto_maximo = impacto_maximo.max(corrida.carro.impacto);
+            assert!(
+                excesso <= 0.5,
+                "passo {i}: o carro atravessou a mureta — {excesso:.2} m além do limite \
+                 (distância {:.2} m, meia-largura {:.2} m)",
+                local.distancia,
+                corrida.pista.meia_largura_em(local.s)
+            );
+        }
+        // E ele tem de ter **chegado** à mureta: um teste que passa com o carro
+        // parado na largada não prova nada sobre a barreira.
+        assert!(
+            fora_maximo > 1.0,
+            "o carro nunca chegou à borda: fora máximo {fora_maximo:.2} m"
+        );
+        assert!(
+            impacto_maximo > 0.05,
+            "encostou sem impacto: {impacto_maximo:.2}"
+        );
+    }
 }
-
-

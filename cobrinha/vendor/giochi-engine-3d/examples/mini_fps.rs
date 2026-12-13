@@ -63,6 +63,7 @@ use giochi_engine_3d::shader::BuiltinShader;
 #[cfg(feature = "hud")]
 use giochi_engine_3d::ui::GlesHud;
 use giochi_engine_3d::{DirectionalLight, RenderContext3D};
+use glow::HasContext;
 use sdl2::keyboard::Keycode;
 
 /// Floor edge length, in world units.
@@ -114,14 +115,28 @@ struct Options {
     quadro: Option<String>,
     /// Draw the cube field with instancing instead of a loop.
     instanced: bool,
-    /// Render scale, `1.0` for full resolution.
-    scale: f32,
+    /// Render scale. `None` keeps whatever the renderer chose (`GIOCHI_RENDER_SCALE`
+    /// or full resolution), so the variable is not silently overridden by the default.
+    scale: Option<f32>,
     /// Print one machine-readable line at the end, for `docs/PERF_LOG.md`.
     bench: bool,
+    /// Present without waiting for vsync (`PresentationMode::Async`).
+    ///
+    /// The render-scale measurement needs it: on the console the panel caps the loop at
+    /// 60 Hz, so a scale that saves 40% of the fill has no way to show it.
+    no_vsync: bool,
     /// Window size. KMSDRM ignores it (the panel is the panel); a desktop or the
     /// `offscreen` driver honours it, which is how the fill-bound case is measured.
     width: u32,
     height: u32,
+    /// Extra copies of the floor to draw, for the fill-rate measurement.
+    ///
+    /// Each copy is nudged one millimetre towards the eye, so the depth test lets it
+    /// through and the fragment work is real — overlapping copies at exactly the same
+    /// depth would be rejected by early-z and measure nothing. This is the only way to
+    /// see what `--scale` saves on a GPU whose frame is otherwise submission-bound.
+    /// Default 1 (the normal scene).
+    overdraw: usize,
     /// Cubes in the instanced field.
     ///
     /// The default 100 is the phase-17 acceptance scene. A console holds 60 FPS by
@@ -146,10 +161,12 @@ impl Default for Options {
             // Instancing is the fast path and the reason the field exists, so it is the
             // default; `--loop` and F2 switch to the comparison arm.
             instanced: true,
-            scale: 1.0,
+            scale: None,
             bench: false,
+            no_vsync: false,
             width: 1280,
             height: 720,
+            overdraw: 1,
             cubes: 100,
             particles: false,
             physics: false,
@@ -185,12 +202,19 @@ impl Options {
                 options.quadro = Some(value.to_string());
             } else if arg == "--bench" {
                 options.bench = true;
+            } else if arg == "--no-vsync" {
+                options.no_vsync = true;
             } else if arg == "--hud" {
                 options.hud = true;
             } else if arg == "--physics" {
                 options.physics = true;
             } else if arg == "--particles" {
                 options.particles = true;
+            } else if let Some(value) = arg.strip_prefix("--overdraw=") {
+                options.overdraw = parse_number(value, "--overdraw")?;
+            } else if arg == "--overdraw" {
+                options.overdraw =
+                    parse_number(next_value(&mut args, "--overdraw")?, "--overdraw")?;
             } else if let Some(value) = arg.strip_prefix("--cubes=") {
                 options.cubes = parse_number(value, "--cubes")?;
             } else if arg == "--cubes" {
@@ -208,26 +232,31 @@ impl Options {
             } else if arg == "--loop" {
                 options.instanced = false;
             } else if let Some(value) = arg.strip_prefix("--scale=") {
-                options.scale = parse_number(value, "--scale")?;
+                options.scale = Some(parse_number(value, "--scale")?);
             } else if arg == "--scale" {
-                options.scale = parse_number(next_value(&mut args, "--scale")?, "--scale")?;
+                options.scale = Some(parse_number(next_value(&mut args, "--scale")?, "--scale")?);
             } else {
                 return Err(format!(
                     "unknown argument '{arg}'; accepted: --frames N, --auto, --quadro PATH, --physics, --hud, \
-                     --instanced, --loop, --scale N, --bench, --width N, --height N, \
-                     --cubes N, --particles"
+                     --instanced, --loop, --scale N, --bench, --no-vsync, --width N, \
+                     --height N, --cubes N, --overdraw N, --particles"
                 ));
             }
         }
 
-        if !(options.scale.is_finite() && options.scale > 0.0) {
-            return Err("--scale must be a positive number".to_owned());
+        if let Some(scale) = options.scale {
+            if !(scale.is_finite() && scale > 0.0) {
+                return Err("--scale must be a positive number".to_owned());
+            }
         }
         if options.width == 0 || options.height == 0 {
             return Err("--width and --height must be non-zero".to_owned());
         }
         if options.cubes == 0 {
             return Err("--cubes must be greater than zero".to_owned());
+        }
+        if options.overdraw == 0 {
+            return Err("--overdraw must be greater than zero".to_owned());
         }
 
         Ok(options)
@@ -403,7 +432,14 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         WindowConfig::new(options.width, options.height),
         "giochi mini_fps",
     )?;
-    let mut render = RenderContext3D::new(context::create(&window)?);
+    // Async presentation is what makes the render-scale effect measurable on a panel
+    // that is otherwise vsync-capped at 60 Hz.
+    let gl = if options.no_vsync {
+        context::create_with_presentation_mode(&window, giochi_engine::PresentationMode::Async)?
+    } else {
+        context::create(&window)?
+    };
+    let mut render = RenderContext3D::new(gl);
     println!(
         "GLES {} on {}",
         render.gles_version().major(),
@@ -565,8 +601,10 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut instanced = options.instanced;
-    render.set_render_scale(Some(options.scale));
-    let mut scale_index = scale_index_for(options.scale);
+    if let Some(scale) = options.scale {
+        render.set_render_scale(Some(scale));
+    }
+    let mut scale_index = scale_index_for(render.render_scale().unwrap_or(1.0));
     // `render.drawable_size()` is still the placeholder until the first `begin_frame`
     // learns the real surface (KMSDRM ignores the requested size), so the expected
     // render size is derived from the window rather than from the renderer.
@@ -625,6 +663,10 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut field_calls: u32 = 0;
     let mut particle_calls: u32 = 0;
     let mut frames: u64 = 0;
+    // Wall time of the draw part of every frame, excluding presentation. The panel
+    // blocks the swap at 60 Hz, so `wall`/`fps` cannot show what a render scale saves;
+    // this can, because `glFinish` waits for the GPU before the clock is read.
+    let mut render_ns_total: u128 = 0;
     // Only the HUD reads it, and it is refreshed once a second: a HUD that recomputed the
     // average every frame would flicker between 59 and 61.
     #[cfg(feature = "hud")]
@@ -667,12 +709,17 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                          draw_calls={draw_calls} field_calls={field_calls} \
                          particle_calls={particle_calls} particles={} \
                          instanced={} cubes={} scale={:.2} render={render_width}x{render_height} \
-                         support={}",
+                         culled={} culling={} vsync={} overdraw={} render_ms={:.2} support={}",
                         frames as f32 / wall,
                         particles.as_ref().map_or(0, BillboardParticleSystem::len),
                         u8::from(instanced),
                         field.len(),
                         render.render_scale().unwrap_or(1.0),
+                        render.frame_culled_draws() + render.frame_culled_instances(),
+                        u8::from(render.frustum_culling()),
+                        u8::from(!options.no_vsync),
+                        options.overdraw,
+                        render_ns_total as f64 / 1e6 / frames.max(1) as f64,
                         render.instancing_support().name(),
                     );
                 }
@@ -777,19 +824,27 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         let (width, height) = render.drawable_size();
         let camera = controller.camera().with_drawable_size(width, height);
 
+        let render_started = std::time::Instant::now();
         render.begin_frame(&window);
         if wireframe {
             render.set_wireframe(true);
         }
 
-        // One draw for the floor, one for every obstacle, one for every crate.
-        render.draw_mesh_colored(
-            floor,
-            shader,
-            &Transform3D::IDENTITY,
-            &camera,
-            Color3D::new(0.32, 0.42, 0.30, 1.0),
-        )?;
+        // One draw for the floor (repeated when `--overdraw` asks for a fill-rate
+        // probe), one for every obstacle, one for every crate.
+        for copy in 0..options.overdraw {
+            // A millimetre towards the eye per copy (the camera is at +Z looking down
+            // -Z): at the same depth the driver's early-z rejects the extra fragments
+            // and the probe measures nothing.
+            let nudge = 0.001 * copy as f32;
+            render.draw_mesh_colored(
+                floor,
+                shader,
+                &Transform3D::from_translation(Vec3::new(0.0, 0.0, nudge)),
+                &camera,
+                Color3D::new(0.32, 0.42, 0.30, 1.0),
+            )?;
+        }
         render.draw_mesh_colored(
             obstacle_batch.mesh(),
             shader,
@@ -892,6 +947,16 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        if options.bench {
+            // Includes the GPU: `glFinish` waits for the queued commands. Presentation
+            // is deliberately outside the measured region — on KMSDRM the swap blocks
+            // until the panel refreshes, which is exactly the signal that hides a
+            // render-scale saving.
+            // SAFETY: the context is current and owned by `render`.
+            unsafe { render.glow().finish() };
+            render_ns_total = render_ns_total.saturating_add(render_started.elapsed().as_nanos());
+        }
+
         let capture = options
             .quadro
             .as_deref()
@@ -970,12 +1035,17 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                          draw_calls={draw_calls} field_calls={field_calls} \
                          particle_calls={particle_calls} particles={} \
                          instanced={} cubes={} scale={:.2} render={render_width}x{render_height} \
-                         support={}",
+                         culled={} culling={} vsync={} overdraw={} render_ms={:.2} support={}",
                         frames as f32 / wall,
                         particles.as_ref().map_or(0, BillboardParticleSystem::len),
                         u8::from(instanced),
                         field.len(),
                         render.render_scale().unwrap_or(1.0),
+                        render.frame_culled_draws() + render.frame_culled_instances(),
+                        u8::from(render.frustum_culling()),
+                        u8::from(!options.no_vsync),
+                        options.overdraw,
+                        render_ns_total as f64 / 1e6 / frames.max(1) as f64,
                         render.instancing_support().name(),
                     );
                 }

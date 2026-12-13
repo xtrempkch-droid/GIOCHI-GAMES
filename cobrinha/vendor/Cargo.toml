@@ -1,6 +1,6 @@
-# Snapshot da GIOCHI-ENGINE 0.5.0 usada pelo Cobrinha.
+# Snapshot da GIOCHI-ENGINE 0.5.4 (tag `v0.5.4`, commit `9eddac0`) usada pelo Cobrinha.
 #
-# Copiada de GIOCHI-ENGINE-3D (commit f12c09b), com uma única alteração local
+# Copiada de GIOCHI-ENGINE-3D (tag v0.5.4), com uma única alteração local
 # declarada no README do jogo: o upscaler aceita escala acima de 1.0
 # (supersampling). As demais crates da engine (capi, lua, net, demo) não são
 # usadas por este jogo e por isso não estão no snapshot.
@@ -9,7 +9,7 @@ resolver = "2"
 members = ["giochi-engine", "giochi-engine-3d"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.4"
 edition = "2021"
 rust-version = "1.86"
 license = "MIT"
@@ -28,7 +28,13 @@ criterion = { version = "0.8", features = ["html_reports"] }
 glow = "0.18"
 bytemuck = { version = "1", features = ["derive"] }
 tobj = "4"
-notify = "6"
-egui = "0.32.3"
+# Production Pack (v0.5.3): `load_gltf`. `gltf` sem `import` (o `image` que ele
+# traria exige MSRV 1.88) e `base64` para os `data:` URI.
+gltf = { version = "1.4", default-features = false, features = ["utils"] }
+base64 = "0.23"
+serde_json = "1.0"
+# `hot_reload`/`devtools`/`physics-*` do `giochi-engine`. Desligadas por omissão.
+notify = "8"
+egui = "0.33.3"
 rapier2d = { version = "0.36", default-features = false, features = ["dim2", "f32", "std", "block-solver"] }
 rapier3d = { version = "0.36", default-features = false, features = ["dim3", "f32", "std", "block-solver"] }

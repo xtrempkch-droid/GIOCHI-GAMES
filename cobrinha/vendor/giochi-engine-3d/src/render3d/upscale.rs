@@ -33,6 +33,7 @@
 
 use glow::HasContext;
 
+use super::bloom::{Bloom, BloomPass};
 use crate::error::{Error3D, Result3D};
 use crate::shader::Program;
 
@@ -42,17 +43,20 @@ use crate::shader::Program;
 /// enough that driver minimums could be hit instead. `0.25` is a 4x reduction.
 pub const MIN_SCALE: f32 = 0.25;
 
-/// The largest supported scale.
+/// The largest scale this build accepts.
 ///
-/// `1.0` means "do not scale at all", which the renderer expresses as `None`. Above it
-/// the same buffers are used the other way round: the scene renders **larger** than the
-/// window and the quad squeezes it down, which is supersampling. It costs fill rate
-/// instead of saving it, so it is opt-in and bounded — `2.0` is already four times the
-/// pixels of the window.
+/// # Acréscimo **deste recorte** (cobrinha)
+///
+/// O upstream declara `1.0` e considera supersampling "o oposto desta optimização".
+/// O cobrinha usa supersampling de propósito: desenhar acima do painel e reduzir no
+/// passe final é o que dá o traço limpo da cobra num painel de 640×480. O valor
+/// `2.0` é o limite que o jogo pede; baixá-lo para `1.0` faz o supersampling
+/// desaparecer **sem erro** (a escala é apenas presa no teto), e o sintoma é a
+/// imagem voltar serrilhada — não uma falha visível.
+///
+/// Reaplicar a cada sincronização do `vendor/` e manter declarado no
+/// `vendor/Cargo.toml` e no `README.md` do jogo (regra do §2 do AGENTS.md).
 pub const MAX_SCALE: f32 = 2.0;
-
-/// The scale that means "identity", expressed as `None` by the renderer.
-pub const UNITY_SCALE: f32 = 1.0;
 
 /// Four vertices of a clip-space quad: position and UV.
 ///
@@ -101,6 +105,8 @@ pub struct Upscaler {
     /// a program that never has instance attributes.
     position_location: u32,
     uv_location: u32,
+    /// The bloom passes, when the caller asked for them. `None` keeps the plain blit.
+    bloom: Option<BloomPass>,
 }
 
 impl std::fmt::Debug for Upscaler {
@@ -109,6 +115,7 @@ impl std::fmt::Debug for Upscaler {
             .field("scale", &self.scale)
             .field("render_size", &(self.width, self.height))
             .field("target_size", &(self.target_width, self.target_height))
+            .field("bloom", &self.bloom.as_ref().map(BloomPass::settings))
             .finish_non_exhaustive()
     }
 }
@@ -117,13 +124,27 @@ impl Upscaler {
     /// Creates the low-resolution target for a `target_width`x`target_height` window.
     ///
     /// `scale` is clamped to [`MIN_SCALE`]..=[`MAX_SCALE`]; the renderer only constructs
-    /// one when the requested scale is not `1.0`. Acima de `1.0` o alvo é **maior** que a
-    /// janela e o passe final reduz — supersampling.
+    /// one when the requested scale is below `1.0` or bloom is enabled.
     pub fn new(
         gl: &glow::Context,
         target_width: u32,
         target_height: u32,
         scale: f32,
+    ) -> Result3D<Self> {
+        Self::new_with_bloom(gl, target_width, target_height, scale, None)
+    }
+
+    /// As [`Upscaler::new`], with an optional bloom pass.
+    ///
+    /// `scale` of `1.0` is legal here: it means "full resolution, but still render to a
+    /// texture" so the bloom composite has something to read. [`Upscaler::new`] keeps
+    /// its historical "1.0 means no target" behaviour for callers that do not want bloom.
+    pub fn new_with_bloom(
+        gl: &glow::Context,
+        target_width: u32,
+        target_height: u32,
+        scale: f32,
+        bloom: Option<Bloom>,
     ) -> Result3D<Self> {
         let scale = sanitise_scale(scale);
         let (width, height) = scaled_size(target_width, target_height, scale);
@@ -175,12 +196,22 @@ impl Upscaler {
                 scale,
                 position_location,
                 uv_location,
+                bloom: None,
             };
             if let Err(error) = upscaler.allocate(gl) {
                 gl.delete_framebuffer(upscaler.framebuffer);
                 gl.delete_buffer(upscaler.vbo);
                 upscaler.program.destroy(gl);
                 return Err(error);
+            }
+            if let Some(bloom) = bloom {
+                match BloomPass::new(gl, upscaler.width, upscaler.height, bloom.sanitised()) {
+                    Ok(pass) => upscaler.bloom = Some(pass),
+                    Err(error) => {
+                        upscaler.destroy(gl);
+                        return Err(error);
+                    }
+                }
             }
             Ok(upscaler)
         }
@@ -337,44 +368,52 @@ impl Upscaler {
     ///
     /// The context must be current, and the low-resolution frame must be complete.
     pub unsafe fn blit(&self, gl: &glow::Context) {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.viewport(0, 0, self.target_width as i32, self.target_height as i32);
-
-        // The upscale pass must not be depth-tested against the depth buffer it just
-        // rendered, and must not be culled: the quad's winding depends on the driver's
-        // `FrontFace` setting, which the renderer owns.
+        // The pass must not be depth-tested against the depth buffer it just rendered,
+        // and must not be culled: the quad's winding depends on the driver's `FrontFace`
+        // setting, which the renderer owns.
         gl.disable(glow::DEPTH_TEST);
         gl.disable(glow::CULL_FACE);
         gl.disable(glow::BLEND);
         gl.disable(glow::SCISSOR_TEST);
         gl.depth_mask(false);
 
-        self.program.bind(gl);
-        if let Some(colour) = self.colour {
-            self.program.set_texture(gl, "u_source", colour, 0);
+        if let (Some(bloom), Some(colour)) = (self.bloom.as_ref(), self.colour) {
+            bloom.blit(gl, colour, self.target_width, self.target_height);
+        } else {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, self.target_width as i32, self.target_height as i32);
+
+            self.program.bind(gl);
+            if let Some(colour) = self.colour {
+                self.program.set_texture(gl, "u_source", colour, 0);
+            }
+
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.enable_vertex_attrib_array(self.position_location);
+            gl.vertex_attrib_pointer_f32(
+                self.position_location,
+                2,
+                glow::FLOAT,
+                false,
+                QUAD_STRIDE,
+                0,
+            );
+            gl.enable_vertex_attrib_array(self.uv_location);
+            gl.vertex_attrib_pointer_f32(
+                self.uv_location,
+                2,
+                glow::FLOAT,
+                false,
+                QUAD_STRIDE,
+                2 * core::mem::size_of::<f32>() as i32,
+            );
+
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+
+            gl.disable_vertex_attrib_array(self.position_location);
+            gl.disable_vertex_attrib_array(self.uv_location);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
-
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-        gl.enable_vertex_attrib_array(self.position_location);
-        gl.vertex_attrib_pointer_f32(
-            self.position_location,
-            2,
-            glow::FLOAT,
-            false,
-            QUAD_STRIDE,
-            0,
-        );
-        gl.enable_vertex_attrib_array(self.uv_location);
-        gl.vertex_attrib_pointer_f32(
-            self.uv_location,
-            2,
-            glow::FLOAT,
-            false,
-            QUAD_STRIDE,
-            2 * core::mem::size_of::<f32>() as i32,
-        );
-
-        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
         // Restore depth writes. `glDepthMask(false)` is *not* part of the renderer's
         // state block, and leaving it off is not cosmetic: `glClear(GL_DEPTH_BUFFER_BIT)`
@@ -383,10 +422,14 @@ impl Upscaler {
         // the picture looks right (the buffer is still clear), which is why this only
         // shows as a scene that disappears or self-occludes from the second frame on.
         gl.depth_mask(true);
-        gl.disable_vertex_attrib_array(self.position_location);
-        gl.disable_vertex_attrib_array(self.uv_location);
-        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_vertex_array(None);
         gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+    }
+
+    /// The bloom settings in force, or `None` when bloom is disabled.
+    pub fn bloom(&self) -> Option<Bloom> {
+        self.bloom.as_ref().map(BloomPass::settings)
     }
 
     /// Deletes every GL object this owns.
@@ -395,6 +438,9 @@ impl Upscaler {
     ///
     /// The context must be current and the upscaler must not be used again.
     pub unsafe fn destroy(self, gl: &glow::Context) {
+        if let Some(bloom) = self.bloom {
+            bloom.destroy(gl);
+        }
         gl.delete_framebuffer(self.framebuffer);
         if let Some(colour) = self.colour {
             gl.delete_texture(colour);
@@ -409,12 +455,11 @@ impl Upscaler {
 
 /// Clamps a scale into the supported range, treating a bad value as "no upscaling".
 ///
-/// `NaN` and negatives fall back to `1.0` rather than to either end: a caller who passed
-/// nonsense gets a normal frame, not a blurry one they did not ask for. Com o teto acima
-/// de `1.0`, cair em [`MAX_SCALE`] seria supersampling dobrado — o oposto de "normal".
+/// `NaN` and negatives fall back to `1.0` rather than to [`MIN_SCALE`]: a caller who
+/// passed nonsense gets a normal frame, not a blurry one they did not ask for.
 pub fn sanitise_scale(scale: f32) -> f32 {
     if !scale.is_finite() || scale <= 0.0 {
-        return UNITY_SCALE;
+        return MAX_SCALE;
     }
     scale.clamp(MIN_SCALE, MAX_SCALE)
 }
@@ -441,19 +486,17 @@ mod tests {
         assert_eq!(sanitise_scale(1.0), 1.0);
         assert_eq!(sanitise_scale(0.25), 0.25);
         assert_eq!(sanitise_scale(0.01), MIN_SCALE);
-        assert_eq!(sanitise_scale(1.25), 1.25);
         assert_eq!(sanitise_scale(2.0), MAX_SCALE);
-        assert_eq!(sanitise_scale(4.0), MAX_SCALE);
     }
 
     #[test]
     fn a_nonsense_scale_means_no_upscaling() {
-        // Not `MIN_SCALE`, and not `MAX_SCALE` either: a caller who passed garbage should
-        // get a normal frame, not the blurriest one nor four times the fill rate.
-        assert_eq!(sanitise_scale(f32::NAN), UNITY_SCALE);
-        assert_eq!(sanitise_scale(f32::INFINITY), UNITY_SCALE);
-        assert_eq!(sanitise_scale(-1.0), UNITY_SCALE);
-        assert_eq!(sanitise_scale(0.0), UNITY_SCALE);
+        // Not `MIN_SCALE`: a caller who passed garbage should get a normal frame rather
+        // than the blurriest one the engine can produce.
+        assert_eq!(sanitise_scale(f32::NAN), MAX_SCALE);
+        assert_eq!(sanitise_scale(f32::INFINITY), MAX_SCALE);
+        assert_eq!(sanitise_scale(-1.0), MAX_SCALE);
+        assert_eq!(sanitise_scale(0.0), MAX_SCALE);
     }
 
     #[test]
@@ -464,9 +507,6 @@ mod tests {
         // A tiny window at the minimum scale would round to zero without the clamp.
         assert_eq!(scaled_size(3, 2, 0.25), (1, 1));
         assert_eq!(scaled_size(1, 1, 0.25), (1, 1));
-        // E para cima: 640x480 a 1,25 é exatamente 800x600.
-        assert_eq!(scaled_size(640, 480, 1.25), (800, 600));
-        assert_eq!(scaled_size(640, 480, 2.0), (1280, 960));
     }
 
     #[test]

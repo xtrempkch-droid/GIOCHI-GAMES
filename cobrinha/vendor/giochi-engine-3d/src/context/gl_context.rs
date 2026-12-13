@@ -24,6 +24,14 @@ use sdl2::video::{GLContext, GLProfile};
 /// Anything other than `3` keeps the GLES 2.0 default. Documented in `docs/3D.md`.
 pub const GL_VERSION_ENV: &str = "GIOCHI_GL_VERSION";
 
+/// Environment variable that turns a software renderer into a hard error.
+///
+/// `softpipe`/`swrast`/`llvmpipe` answer `GL_VERSION` exactly like the panfrost GPU
+/// does, so "the context opened" proves nothing about the GPU. Diagnostics and the
+/// hardware gate read `GL_RENDERER`; this switch makes that check fatal for a caller
+/// that must not silently benchmark the CPU.
+pub const STRICT_GPU_ENV: &str = "GIOCHI_STRICT_GPU";
+
 /// Which GLES version the context was actually created with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlesVersion {
@@ -171,6 +179,23 @@ fn create_with_optional_presentation(
     let version = detect_version(&glow, requested);
     let extensions = query_extensions(&glow);
 
+    // `GL_VERSION` is identical on the panfrost GPU and on Mesa's CPU fallback; only
+    // `GL_RENDERER` tells them apart. A benchmark run on `softpipe` reports a plausible
+    // number for a machine nobody owns, so the strict mode refuses to start.
+    if renderer_is_software(&adapter) {
+        if strict_gpu_required() {
+            return Err(Error3D::context(format!(
+                "the GL renderer is software ({adapter}); {STRICT_GPU_ENV}=1 forbids \
+                 running on the CPU. GL_VERSION looks identical on software and hardware, \
+                 so read GL_RENDERER, not GL_VERSION."
+            )));
+        }
+        log::error!(
+            "the GL renderer is software ({adapter}); GL_VERSION is not a GPU proof. \
+             Set {STRICT_GPU_ENV}=1 to make this fatal."
+        );
+    }
+
     if requested == GlesVersion::Gles3 && version == GlesVersion::Gles2 {
         // Not an error: the driver answered with what it has. Silently degrading
         // would hide the reason a 3.0-only code path later fails to compile.
@@ -259,6 +284,15 @@ impl GlContext {
         &self.adapter
     }
 
+    /// Whether `GL_RENDERER` names a CPU fallback rather than a GPU.
+    ///
+    /// Use this in every diagnostic that would otherwise treat "there is a GL
+    /// context" as "there is a GPU": `GL_VERSION` is identical on panfrost and on
+    /// `softpipe`, so a version check cannot answer this question.
+    pub fn is_software_renderer(&self) -> bool {
+        renderer_is_software(&self.adapter)
+    }
+
     /// Whether the context can use GLES 3.0 features (VAOs are core, instancing, ...).
     ///
     /// Every 3.0-only path must check this first; see ADR-038.
@@ -325,6 +359,33 @@ fn describe_adapter(gl: &glow::Context) -> String {
         let vendor = gl.get_parameter_string(glow::VENDOR);
         format!("{renderer} ({vendor})")
     }
+}
+
+/// Whether a `GL_RENDERER` (optionally with the vendor suffix) names a CPU renderer.
+///
+/// The comparison is case-insensitive and looks for whole tokens, because a real driver
+/// may call itself `Mali-G31 (Panfrost)` while Mesa's fallback is plain `softpipe`.
+/// `llvmpipe` is included on purpose: it is the fastest CPU path exactly where a
+/// benchmark is most tempting to run.
+pub fn renderer_is_software(renderer: &str) -> bool {
+    let lower = renderer.to_ascii_lowercase();
+    ["softpipe", "swrast", "llvmpipe", "softgl", "software"]
+        .iter()
+        .any(|token| {
+            lower
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|part| part == *token)
+        })
+        || lower.contains("software rasterizer")
+        || lower.contains("software renderer")
+}
+
+/// Whether [`STRICT_GPU_ENV`] asks for a fatal software-renderer check.
+fn strict_gpu_required() -> bool {
+    matches!(
+        std::env::var(STRICT_GPU_ENV).as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
 }
 
 fn detect_version(gl: &glow::Context, requested: GlesVersion) -> GlesVersion {
@@ -454,5 +515,37 @@ mod tests {
         // Cannot mutate the environment safely in a parallel test binary; only assert
         // the mapping function's default branch is reachable.
         assert_eq!(GlesVersion::Gles2.major(), 2);
+    }
+
+    #[test]
+    fn a_software_renderer_is_recognised_by_gl_renderer() {
+        // The measured pair from the R35S image: the version strings can be identical,
+        // so the check reads the renderer name and nothing else.
+        for software in [
+            "softpipe (Mesa)",
+            "swrast (Mesa)",
+            "llvmpipe (LLVM 18.1.8, 128 bits)",
+            "Software Rasterizer (Apple)",
+            "SOFTPIPE",
+        ] {
+            assert!(
+                renderer_is_software(software),
+                "{software} must be treated as software"
+            );
+        }
+
+        for hardware in [
+            "Mali-G31 (Panfrost)",
+            "Mali-G52 (Panfrost)",
+            "Adreno (TM) 610",
+            "NVIDIA Tegra X1",
+            "llvmpipe_not_really",
+            "Apple M2",
+        ] {
+            assert!(
+                !renderer_is_software(hardware),
+                "{hardware} must not be treated as software"
+            );
+        }
     }
 }

@@ -27,11 +27,13 @@ um quadro por vblank e o flip **não** se sobrepõe ao desenho.
 
 ```bash
 # bancada de x86_64: medir e testar. Nada aqui é entrega (R4).
-cargo test --workspace                        # 241 (ui-sdl) + 146 (core, 2 ignorados)
+cargo test --workspace                        # 243 (ui-sdl) + 157 (core, 2 ignorados)
+./scripts/gates.sh                            # os portões de uma vez (build, testes, doc, smoke, aarch64)
 cargo build --release
 cargo clippy --workspace --all-targets        # zero erro; o jogo e o núcleo são forbid(unsafe_code)
 SDL_VIDEODRIVER=offscreen ./target/release/giochi-neon-drift --quadro /tmp/q.bmp
 SDL_VIDEODRIVER=offscreen ./target/release/giochi-neon-drift --frames 600 --json
+SDL_VIDEODRIVER=offscreen ./target/release/giochi-neon-drift --orcamento --mapa circuito
 ./target/release/giochi-neon-drift --mapa boavista --tela corrida --passos 800 --piloto
 ```
 
@@ -52,9 +54,15 @@ export PKG_CONFIG_LIBDIR="$HOME/.cache/giochi-arm64/pkgconfig"
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$HOME/.cache/giochi-arm64/cc-aarch64.sh"
 export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
 export RUSTFLAGS="-L $HOME/.cache/giochi-arm64/devlibs -L $HOME/.cache/giochi-arm64/sysroot/usr/aarch64-linux-gnu/lib"
-cargo build --release --target aarch64-unknown-linux-gnu
+./scripts/build-aarch64.sh --instalar          # build + ELF aarch64 + NEEDED + bin/
 file target/aarch64-unknown-linux-gnu/release/giochi-neon-drift   # ELF aarch64, stripped
 ```
+
+`scripts/build-aarch64.sh` faz o que o bloco acima faz à mão e **confere o
+artefato**: o ELF tem de ser ARM aarch64 e o `NEEDED` tem de continuar sendo só
+`libSDL2*`, `libc`, `libm` e `libgcc_s`. `--instalar` copia já `strip`ado para
+`bin/`. O `scripts/check-aarch64.sh` é a versão rápida (`cargo check`) para o
+laço de edição.
 
 O `CC_aarch64_unknown_linux_gnu` não é decoração: sem ele o `cc` do host é usado
 para montar o assembly, e o link morre reclamando de arquitetura — mensagem que
@@ -171,8 +179,8 @@ no X35H e no R35S sem uma linha de código por aparelho.
 | Aparelho | Painel | fps | O que limita |
 | --- | --- | --- | --- |
 | X35H (RK3566, Mali-G52) | 640×480 | **36,6 a 37,1 nos cinco mapas** | o conjunto: o `cobrinha` mede 49,3 no mesmo instante e `--so asfalto` 49,2 |
-| X55 (RK3566, painel 720×1280) | 720×1280 | **36,6 a 37,8** depois da modernização (39,5 antes) | `1,04 ms + 0,154 ms por desenho + 16,7 ms de flip`, em série — ver abaixo |
-| R35S (RK3326, Mali-G31) | 640×480 | **não medido** | — (a rodada de 09/11 só mediu quadro e HUD) |
+| X55 (RK3566, painel 720×1280) | 720×1280 | **36,6 a 37,8** medidos antes da correção do relógio (ver "O sleep de 13,3 ms" abaixo) | CPU do desenho + swap; **não** é o flip somando — ver abaixo |
+| R35S (RK3326, Mali-G31) | 640×480 | **41,6** depois da correção do relógio (30,9 antes) | CPU do desenho (12,2 ms) + swap; `--so carros`/`--so hud` batem no teto do painel (59,7) |
 
 Medido no X55 já instalado, `--frames 600`, `--sem-vsync`, launcher parado:
 
@@ -182,13 +190,70 @@ Medido no X55 já instalado, `--frames 600`, `--sem-vsync`, launcher parado:
 | circuito | 37,8 | 9,79 | 60 | 251 568 |
 | salar | 36,6 | 10,61 | 60 | 203 524 |
 
-A conta fecha com o `ms_cpu` das três linhas, e é ela que explica o teto:
-`1/(0,0103 s + 0,0167 s) = 37,0` contra 36,9 medidos; `1/(0,0098 + 0,0167) = 37,8`
-contra 37,8; `1/(0,0106 + 0,0167) = 36,6` contra 36,6. Ou seja, o quadro é **CPU
-seguida do flip**, em série: o `eglSwapBuffers` do KMSDRM bloqueia até o
-page-flip do quadro anterior terminar no vblank, e esse tempo não é usado para
-adiantar o próximo quadro. Cortar vértices (avenida 168 mil → circuito 252 mil,
-um aumento de 50 %) não muda o fps, o que confirma que a GPU não é o limite.
+Reconfirmado em 03/12/2026 com o binário **1.1.0** (engine 0.5.1) no X55, e o
+mesmo comando — mais a remoção das **oito malhas vazias**, que deixaram de gastar
+chamada (`desenhos` 60 → 52 na avenida) com o quadro **byte a byte idêntico**:
+
+| Configuração | desenhos | ms de CPU | fps |
+| --- | ---: | ---: | ---: |
+| 1.1.0, corrida completa | 52 | 9,58 | 35,8 / 35,7 / 36,4 |
+| 0.4.0, corrida completa (mesmo aparelho) | 60 | 9,44–9,78 | 36,6 / 36,2 |
+
+O A/B mostra que a sincronização do `vendor/` **não custou fps** no aparelho. E
+duas medições novas fecham a natureza do limite: `--escala 0.5` (25 % dos pixels)
+dá **34,9 fps**, pior que 1,0 — não é fill; e um draw de 37 mil vértices custa o
+mesmo que um de 4 (1,27 × 1,24 ms) — não é vértice. É o flip em série, como a
+fórmula acima já dizia.
+
+O **R35S** (RK3326, 640×480) mede o mesmo padrão, com o teto do painel em 59,5
+com 0 desenhos e **30,6 fps** na corrida completa. A decomposição, com o
+instrumento corrigido (`--so carros`/`--so hud` antes não desenhavam nada e
+reportavam 59,5 fps com 0 desenhos):
+
+| Grupo | desenhos | ms de CPU | fps |
+| --- | ---: | ---: | ---: |
+| `--so asfalto` (nada) | 0 | 0,72 | 59,5 |
+| `--so carros` | 13 | 3,56 | 51,5 |
+| `--so hud` | 13 | 5,61 | 46,2 |
+| `--so mundo` | 24 | 5,42 | 36,4 |
+| completo | 52 | 12,93 | 30,6 |
+
+O A/B no R35S também é neutro: 0.4.0 dá 31,3 / 31,2 (60 desenhos) e o 0.5.1 dá
+31,5 / 31,7 (52 desenhos); o binário final mede 31,7 / 31,6.
+
+A pendência **não é deste repositório**: o corpo da issue para o
+`GIOCHI-SYSTEM`, com reprodução e critério de aceitação nos **dois** aparelhos,
+está em [`docs/PENDENCIA-PLATAFORMA-FLIP.md`](docs/PENDENCIA-PLATAFORMA-FLIP.md).
+O que a engine poderia devolver está medido em
+[`docs/PERF_LOG.md`](docs/PERF_LOG.md#proposta-à-engine-r2--cor-por-instância)
+(proposta R2, não implementada).
+
+### O sleep de 13,3 ms: o defeito que a sonda da plataforma expôs
+
+A resposta da [`GIOCHI-SYSTEM#20`](https://github.com/xtrempkch-droid/GIOCHI-SYSTEM/issues/20)
+mediu no R35S que `draw + swap` é **constante** em 16,7 ms — o SDL2 faz
+*pipelining*. Investigando a contradição com a soma que este README mostrava,
+o culpado estava cá: `crates/core/src/relogio.rs` mandava `sleep(intervalo)`
+**mesmo com o quadro atrasado**, somando 13,3 ms a todo quadro que estourasse o
+orçamento.
+
+| Configuração no R35S | antes | depois |
+| --- | ---: | ---: |
+| corrida completa | 30,9 fps | **41,6 fps** (+35 %) |
+| `--so mundo` | 36,9 | **46,0** |
+| `--so carros` | 52,1 | **59,7** (teto do painel) |
+| `--so hud` | 46,2 | **59,7** (teto do painel) |
+| 0 draws | 59,5 | 59,8 |
+
+O `--json` ganhou `ms_sim` e `ms_swap`, e a conta agora fecha:
+`frame = cpu + swap + ~0`. O teste `quadro_atrasado_nao_dorme` falha com o
+código antigo e passa com o novo; `quadro_no_ritmo_dorme_so_o_que_sobra` guarda
+o outro lado (quem chega adiantado continua sendo segurado pelo teto de 75 Hz).
+
+A conta daquela medição fechava porque somava o **sleep do relógio**, não o
+flip: `1/(cpu + 0,0133 + swap)`. Depois da correção, o modelo honesto é
+`frame ≈ cpu + swap`, e o swap encolhe quando o CPU cresce — que é o
+*pipelining* que a sonda da plataforma mediu.
 
 O `--so`, que desenha um recorte, localiza o custo dentro do quadro:
 
@@ -1518,7 +1583,7 @@ depois    lanternas 149 px  ·  faróis 54 px    ← de frente
 
 ![Carro antes e depois](../../../docs/imagens/neon-drift-carro-antes-depois.png)
 
-## Arquitetura depois da modernização (engine 3D 0.4.0)
+## Arquitetura depois da modernização (engine 3D 0.5.1)
 
 O jogo continua com a mesma divisão de antes — **núcleo puro** contra
 **aparelho** —, mas o lado do aparelho ganhou quatro módulos com
@@ -1711,11 +1776,150 @@ do `giochi-engine-3d/` era vazio. O snapshot foi refeito por cópia de
 `giochi-engine/src`, `giochi-engine/tests`, `giochi-engine-3d/src` e
 `giochi-engine-3d/shaders`.
 
+## Sincronização com a engine 0.5.1 (03/12/2026)
+
+O upstream foi de `88741aa` (0.4.0) para a tag **`v0.5.1`**. A cópia foi refeita
+pelo procedimento do §8 do `AGENTS.md` — `git archive v0.5.1` dos três crates
+(`giochi-engine`, `giochi-engine-3d`, `giochi-net`) sobre o `vendor/`, sem
+`--delete` para os arquivos locais sobreviverem — e o `vendor/Cargo.toml` foi
+reescrito para o recorte (versão 0.5.1, `rust-version` 1.86, membros reduzidos
+aos três, `rapier`/`egui`/`notify` declarados mas atrás de feature).
+
+**Nenhuma quebra de API no jogo.** Os quatro pontos que a 0.4.0 exigiu
+(`create_texture_from_rgba`, a ordem de `draw_mesh_textured`, `gl_name()`) não
+mudaram de novo: o jogo compilou com zero alteração de código, e a suíte inteira
+passou na primeira tentativa (385 testes naquele momento; os testes de i18n e de
+ficha de pista vieram depois).
+
+### O pin **passou a ser `v0.5.4`** (03/12/2026)
+
+Em 03/12/2026 a `GIOCHI-ENGINE-3D` publicou a **0.5.4** (o Production Pack:
+`giochi_engine::save` com slots versionados, `i18n`, as câmeras de jogo, o
+`giochi-editor`), e a cópia daqui foi **sincronizada para ela no mesmo dia**.
+A sincronização não exigiu uma linha no código do jogo: os 402 testes passaram à
+primeira. Exigiu reaplicar as cinco adições locais e **acompanhar um contrato
+novo** — o `textured.frag` da 0.5.4 declara `v_world_position` (fog), e o
+`textured_instanced.vert` desta cópia tinha de passar a emitir o varying, senão o
+link falhava.
+
+O que mudou, medido: `desenhos` 52 → **42** e `vertices` 168 092 → **149 428**
+(o frustum culling da 0.5.4), sem mudar um pixel; o quadro muda no máximo
+**3/255** por um arredondamento de interpolação de UV que o varying novo
+introduz, e isso está isolado em [`docs/ENGINE-UPDATE.md`](../docs/ENGINE-UPDATE.md).
+No R35S o fps ficou igual (41,6 → 41,6–41,8).
+
+O que a 0.5.4 permite agora, e fica como adoção opcional (não é defeito): trocar
+o catálogo caseiro (`crates/core/src/i18n.rs`) pelo `giochi_engine::i18n`,
+persistir perfil e melhores tempos com `save`, usar `platform::rotation` no lugar
+da deteção própria, e as câmeras de perseguição da engine no lugar do
+`CameraJogo`.
+
+### O que a 0.5.1 traz, e o que o jogo **não** adotou
+
+| Recurso novo | Por que o jogo continua com o dele |
+| --- | --- |
+| `giochi_engine_3d::ui::GlesHud` (feature `hud`) | o HUD atual é fonte 5×7 em dados e já está medido no painel; trocar por egui custaria um atlas de fonte e um backend a mais sem resolver defeito |
+| `particles::BillboardParticleSystem` | as partículas do jogo são atlás de sprites + `TexturedInstanced`, o que a engine não faz com um `u_tint` por lote |
+| `physics-3d` (Rapier) | a física arcade é o jogo (aderência, drift, nitro, rampa); um corpo rígido trocaria o modelo por outro |
+| `hot_reload`, `gltf`, `animation` | nenhum asset do jogo é quente nem esqueletal (ver B3 do upgrade) |
+| `camera` (perseguição/shake/cutscene) | **não existe na 0.5.1** — é da 0.5.3. O `CameraJogo` do jogo já faz perseguição com atraso, roll e tremor |
+
+A sincronização foi **neutra em custo**: mesmas 60 chamadas de desenho, mesmos
+168 124 vértices e mesmo `ms_cpu` (0,32 ms) na corrida. A tabela antes/depois
+está em [`docs/PERF_LOG.md`](docs/PERF_LOG.md).
+
+### As cinco adições locais, reaplicadas
+
+O `rsync` sobrescreve os arquivos que existem nos dois lados, então as cinco
+foram **reaplicadas à mão** sobre a 0.5.1 e cada uma continua com o comentário
+que diz que é local. A lista canônica, com o sintoma de cada uma quando ausente,
+é a tabela [Cinco adições que são **deste vendor**](#cinco-adições-que-são-deste-vendor-não-do-upstream)
+— ela é a única fonte, para não haver duas listas envelhecendo separadas.
+
+A correção de `wire.rs` (coordenada em `f32`, `hp` em `u16`) **passou a estar no
+upstream** na 0.5.1: deixou de ser adição local. É a prova de que a regra
+funciona — a correção foi feita no jogo, propagada por issue (R2) e o snapshot
+seguinte trouxe a versão oficial.
+
+## Texto de tela: `crates/core/src/i18n.rs`
+
+Todo rótulo que o jogador lê vem de um catálogo com duas línguas (`pt-BR` padrão,
+`en`), e não de literais no ponto de desenho. O idioma se escolhe por
+`GIOCHI_IDIOMA` (ambiente) ou `--idioma` (linha de comando), e o `--idioma`
+vence o ambiente.
+
+```bash
+giochi-neon-drift --idioma en            # MENU: TRACK / DIFFICULTY / QUALITY / PLAY
+giochi-neon-drift --quadro /tmp/en.bmp --tela titulo --idioma en
+GIOCHI_IDIOMA=en giochi-neon-drift       # o ambiente vale quando não há --idioma
+```
+
+O que o catálogo garante, por teste:
+
+- **toda** `Chave` tem linha nas duas línguas, e nenhuma chave aparece duas
+  vezes (duas linhas = uma nunca é lida, e qual vale depende da ordem);
+- **todo** texto desenha na fonte 5×7 de `fonte.rs` — o teste roda
+  `para_ascii` + glifo por caractere, que é o mesmo caminho do desenho. Sem ele,
+  uma tradução com `’` viraria um buraco no meio da palavra;
+- o idioma **padrão** continua sendo o português: `--quadro` sem `--idioma` é
+  byte a byte igual ao `--idioma pt` (medido: 0 de 307 200 pixels de diferença).
+
+Nomes próprios (`NEON DRIFT`, os cinco mapas, `VULTO`/`BRASA`/`TURBO`) e
+vocabulário de máquina (`KM/H`, `NITRO`, `DRIFT`, o resumo `LAN HOST … SNAPSHOT`)
+ficam **fora** do catálogo de propósito: os primeiros são nomes, e os últimos são
+o contrato que o README cita literalmente.
+
+## Verificar, não afirmar
+
+Os portões ficam em `scripts/` e rodam o que é verificável numa máquina sem
+aparelho:
+
+```bash
+./scripts/gates.sh              # build, testes, rustdoc, smoke determinístico, aarch64
+SKIP_ARM64=1 ./scripts/gates.sh # iteração sem a toolchain cruzada
+./scripts/build-aarch64.sh      # release aarch64 + ELF aarch64 + NEEDED dentro do contrato
+```
+
+O `gates.sh` confere no smoke que duas execuções de `--frames 120` produzem a
+**mesma simulação** (`passos`, `s`, `x`, `z`, `volta`, `progresso`, `tempo`,
+`nitro`) e que `recursos` fecha em `0/0/0`. A comparação é da simulação e não do
+JSON inteiro: `segundos`, `fps` e `ms_cpu` medem o relógio da máquina.
+
+`rustfmt` e `clippy` entram como **relatório** por padrão (a árvore já tinha 229
+hunks e 22 avisos antes deste trabalho) e como portão com `ESTRITO=1`. Os
+números medidos, com comando e reprodutibilidade, estão em
+[`docs/PERF_LOG.md`](docs/PERF_LOG.md).
+
+### Orçamento de malhas
+
+`--orcamento` imprime quanto de VBO/IBO a cena ocupa na GPU, por material, usando
+`mesh_vertex_count`/`mesh_index_count` da engine — o que o buffer **subiu**, não
+o que o `.obj` declara:
+
+```console
+$ giochi-neon-drift --orcamento --mapa circuito
+malha             vértices   índices      bytes
+...
+reflexos             74832    112248    2843616
+...
+TOTAL               222780    334866    8468424  (8269 KiB)
+```
+
+O circuito é o pior dos cinco mapas com **8 269 KiB**; o `gates.sh` mede esse
+mapa e exige ≤ 9 216 KiB (o portão foi provado: com teto 8 000 ele falha). Não
+houve LOD porque a conta não pede: 8,3 MB é 0,8 % de 1 GB, o quadro custa
+0,32 ms e cada malha grande é uma chamada. Os números por mapa e por material
+estão em [`docs/PERF_LOG.md`](docs/PERF_LOG.md#orçamento-de-malhas-a4).
+
 ## Correções **deste vendor** no `giochi-net`
 
 | Correção | Sintoma sem ela |
 | --- | --- |
 | snapshot com `x`/`z` em `f32` e `hp` em `u16` (`wire.rs`), `TAM_INIMIGO` 14, `VERSAO_PROTOCOLO` 2 | coordenada negativa vira `0`: metade do mapa colapsa nos eixos e o cliente fica com o carro na origem; o rumo perde os 8 bits altos |
+
+| Correção | Sintoma sem ela |
+| --- | --- |
+| `platform/sdl.rs`: o aviso de rotação passou a olhar o **modo entregue** pelo toolkit | num painel retrato ele avisava `the picture will be turned` mesmo quando o SDL2 da imagem já apresentava girado — mandava procurar um defeito que não existe (issue #7). Adição local, para sair na próxima sincronização quando o upstream a receber |
 
 **Já propagado.** O defeito era do crate, não deste vendor: a correção subiu
 para o engine partilhado (`GIOCHI-ENGINE-3D/giochi-net`, entrada em
@@ -1850,6 +2054,42 @@ o outro lado". `girar_rect(Ccw90)` leva o projeto em `(y, W−x)`; a inversa lev
 o painel em `(y, H−x)` com as medidas trocadas. Girar 90° para o lado errado
 produz uma **transposta**, que num quadro quase simétrico passa despercebida.
 
+### 3. A imagem de 06/12/2026 gira no toolkit — e o jogo deixou de girar
+
+O `GIOCHI-SYSTEM` fechou a rotação **no toolkit** (issue deles `#22`, patch
+`b4f2244`): o `libSDL2` lê a propriedade DRM `panel orientation` e apresenta o
+quadro girado no `SwapWindow`. Num painel 720×1280 o app passa a receber uma
+janela **1280×720**, em paisagem.
+
+Isso inverteu a pergunta do jogo. Antes ele perguntava *"o arquivo pede giro?"*
+e obedecia (`fbcon/rotate=3` → `Ccw90`). Agora, se ele gira e o toolkit também,
+o resultado fica **180° fora** — a interface deitada, que é pior que o defeito
+original.
+
+A correção é a guarda de [`video::aplicar_guarda`](crates/ui-sdl/src/video.rs):
+a decisão dos arquivos só vale se a **janela** ainda for retrato. Medido no X55
+em 13/12/2026, com a imagem `1263fc6` (a primeira que publica o patch):
+
+```text
+antes   neon-drift: painel 1280x720, rotação Ccw90 (sistema (fbcon/rotate))
+        neon-drift: prova de rotação — Ccw90, projeto 720x1280, painel 1280x720
+
+depois  neon-drift: painel 1280x720, rotação Nenhuma (janela paisagem (o toolkit girou))
+        neon-drift: prova de rotação — Nenhuma, projeto 1280x720, painel 1280x720
+```
+
+O `720x1280` do "antes" é o defeito em número: o projeto não cabe na janela, e
+o desenho sai esticado e girado por cima de um quadro que o SDL já girou.
+
+Numa imagem **sem** o patch a janela continua sendo o painel (retrato), a guarda
+não age e o jogo gira como antes — é o mesmo binário nos dois mundos. Os testes
+`janela_paisagem_zera_o_giro_declarado`, `janela_retrato_mantem_o_giro_declarado`
+e `o_resolver_recusa_girar_janela_paisagem` prendem os três casos; os dois
+primeiros foram provados a falhar com a guarda desligada.
+
+A regra que fica, e que vale para qualquer jogo novo: **enquanto rodar por SDL2,
+o app não gira o próprio conteúdo.** A janela entregue é a lógica.
+
 ## A engine vendorizada, e o que o phase-18 trouxe
 
 O crate `vendor/giochi-engine-3d` é um **recorte** do
@@ -1967,23 +2207,28 @@ binário que só falha no aparelho mais antigo.
 
 ```text
 crates/core/     regras puras: mapa, pista, carro, drift, IA, corrida, fonte,
-                 HUD, relógio e o piloto artificial. Sem SDL, sem janela e sem
-                 arquivo: 146 testes.
+                 HUD, i18n, relógio e o piloto artificial. Sem SDL, sem janela e
+                 sem arquivo: 157 testes.
 crates/ui-sdl/   cena 3D, efeitos, malhas, texturas e atlas de sprites
                  procedurais (ou folha externa em BMP), áudio, evdev, gamepad,
                  rede LAN, menu do título, perfil e o laço. É a única parte que
-                 precisa de tela: 241 testes.
-vendor/          cópia isolada da GIOCHI-ENGINE-3D 0.4.0 e do `giochi-net`
+                 precisa de tela: 243 testes.
+vendor/          cópia isolada da GIOCHI-ENGINE-3D 0.5.1 e do `giochi-net`
                  (features `laminar` e `mdns`). A engine original é outro
-                 repositório e **não** é editada por este app; as duas adições
-                 locais estão listadas na seção de sincronização.
+                 repositório e **não** é editada por este app; as **cinco**
+                 adições locais estão listadas na seção de sincronização.
 assets/modelos/  `carro.obj` e `portal.obj`. Gerados por
                  `scripts/gerar-modelos.mjs`; o jogo carrega por
                  `render.load_obj_mesh` e, se o arquivo faltar no aparelho, usa
                  uma cópia embutida no binário — mesmo caminho de carga nos dois
                  casos.
-scripts/         `gerar-modelos.mjs`: regera os dois `.obj` com winding
-                 anti-horário para fora. Rodar depois de mudar proporções.
+scripts/         `gerar-modelos.mjs` regera os dois `.obj` com winding
+                 anti-horário para fora. `gates.sh`, `check-aarch64.sh` e
+                 `build-aarch64.sh` são os portões (ver "Verificar, não afirmar").
+docs/            `PERF_LOG.md` (antes/depois medido, com comando, no PC e no
+                 X55), `TRACK_SPECS.md` (as cinco pistas em números, medidos por
+                 teste) e `PENDENCIA-PLATAFORMA-FLIP.md` (R2: o flip do KMSDRM
+                 soma ao desenho e trava os 59 fps no aparelho).
 TEXTURAS.md      guia de arte: tamanho, canais, escala no mundo, faixa de
                  luminância, as três armadilhas de BMP e onde mexer para cada
                  mudança.

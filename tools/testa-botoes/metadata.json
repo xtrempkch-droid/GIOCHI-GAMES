@@ -1,0 +1,14 @@
+{
+  "title": "Testa Botões",
+  "slug": "testa-botoes",
+  "developer": "Giochi",
+  "version": "1.0.0",
+  "arch": "aarch64",
+  "runtime": "native",
+  "kind": "app",
+  "entrypoint": "bin/giochi-testa-botoes",
+  "graphics_api": "gles2",
+  "category": "Diagnóstico",
+  "releaseYear": 2026,
+  "license": "MIT"
+}

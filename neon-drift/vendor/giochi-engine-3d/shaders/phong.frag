@@ -13,9 +13,34 @@ uniform float u_ambient_strength;
 uniform float u_specular_strength;
 uniform float u_shininess;
 uniform vec3 u_camera_position;
+// PBR-lite (ADR-074): the two numbers a metallic-roughness material owns that a Blinn-Phong
+// term can express. `u_emissive` is added after lighting; `u_metallic` tints the highlight
+// with the surface colour and removes the diffuse term.
+uniform vec3 u_emissive;
+uniform float u_metallic;
+// Fog (docs/3D.md §5.1). Disabled costs one multiply by zero; enabled costs one length
+// and at most one exp, which is the cheap end of what a Mali-G31 tolerates.
+uniform vec3 u_fog_color;
+uniform float u_fog_start;
+uniform float u_fog_end;
+uniform float u_fog_density;
+uniform float u_fog_enabled;
 
 varying vec3 v_world_normal;
 varying vec3 v_world_position;
+
+float fog_factor() {
+    if (u_fog_enabled < 0.5) {
+        return 0.0;
+    }
+    float distance = length(v_world_position - u_camera_position);
+    if (u_fog_density > 0.0) {
+        float scaled = u_fog_density * distance;
+        return clamp(1.0 - exp(-scaled * scaled), 0.0, 1.0);
+    }
+    float range = max(u_fog_end - u_fog_start, 0.0001);
+    return clamp((distance - u_fog_start) / range, 0.0, 1.0);
+}
 
 void main() {
     vec3 normal = normalize(v_world_normal);
@@ -37,9 +62,16 @@ void main() {
         specular = pow(max(dot(normal, half_vector), 0.0), u_shininess);
     }
 
-    vec3 ambient = u_color.rgb * u_ambient_strength;
-    vec3 direct = u_color.rgb * u_light_color * diffuse;
-    vec3 highlight = u_light_color * specular * u_specular_strength;
+    // A metal has no diffuse term: what it does not reflect specularly it does not
+    // reflect at all. Its highlight is tinted by its own colour, which is the whole
+    // visible difference between chrome and white plastic.
+    vec3 surface = u_color.rgb;
+    vec3 tint = vec3(1.0);
 
-    gl_FragColor = vec4(ambient + direct + highlight, u_color.a);
+    vec3 ambient = u_color.rgb * u_ambient_strength;
+    vec3 direct = surface * u_light_color * diffuse;
+    vec3 highlight = tint * u_light_color * specular * u_specular_strength;
+
+    vec3 lit = ambient + direct + highlight;
+    gl_FragColor = vec4(mix(lit, u_fog_color, fog_factor()), u_color.a);
 }

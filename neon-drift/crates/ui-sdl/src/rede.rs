@@ -1777,6 +1777,77 @@ mod testes {
     }
 
     #[test]
+    fn o_laco_lan_entrega_snapshot_ponta_a_ponta() {
+        // O `loopback_smoke` da engine prova o `giochi-net`; este prova a
+        // **fiação do jogo**: host e cliente de verdade, sockets de verdade, o
+        // mesmo `processar`/`passo_host`/`publicar_host`/`aplicar_cliente` que o
+        // laço de quadro chama. Sem ele, "a LAN funciona" é o que o README diz
+        // de uma medição antiga — e o defeito de coordenada do `wire.rs` já
+        // mostrou que uma ida-e-volta de unidade não pega o fio de ponta a ponta.
+        //
+        // Porta derivada do PID: dois `cargo test` ao mesmo tempo não brigam
+        // pela mesma. O host ocupa `porta` (snapshot) e `porta + 1` (controle),
+        // então o intervalo fica longe das efêmeras e das bem conhecidas.
+        let mut par = None;
+        for tentativa in 0..3u16 {
+            let porta = 41_000 + ((std::process::id() % 500) as u16) * 3 + tentativa * 2;
+            if let Ok(host) = Rede::hospedar(Some(porta)) {
+                par = Some(host);
+                break;
+            }
+        }
+        let mut host = par.expect("nenhuma porta livre para o host de teste");
+        let endereco = host
+            .endereco_host
+            .expect("host recém-hospedado tem endereço");
+        let mut cliente = match Rede::entrar(endereco) {
+            Ok(c) => c,
+            Err(erro) => panic!("cliente não abriu: {erro}"),
+        };
+
+        let mut corrida_host = Corrida::com_mapa(giochi_neon_drift_core::mapa::PADRAO);
+        corrida_host.comecar();
+        corrida_host.contagem = 0.0;
+        let mut corrida_cliente = Corrida::com_mapa(giochi_neon_drift_core::mapa::PADRAO);
+
+        // 5 s de prazo: loopback é submilissegundo; o prazo só impede um teste
+        // travado de travar o `cargo test` inteiro.
+        let inicio = Instant::now();
+        let dt_passo = 1.0 / 75.0;
+        while inicio.elapsed() < Duration::from_secs(5) {
+            host.processar(&mut corrida_host);
+            host.passo_host(&mut corrida_host, dt_passo);
+            let _ = host.publicar_host(&mut corrida_host);
+            cliente.processar(&mut corrida_cliente);
+            let _ = cliente.aplicar_cliente(&mut corrida_cliente, &Entrada::PARADA, 1.0 / 60.0);
+            if cliente.snapshots_recebidos > 0 && cliente.recebeu_lobby {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            cliente.recebeu_lobby,
+            "o cliente não recebeu o lobby em 5 s (papel {:?}, estado {:?})",
+            cliente.papel(),
+            cliente.estado_servidor
+        );
+        assert!(
+            cliente.snapshots_recebidos > 0,
+            "nenhum snapshot em 5 s (papel {:?}, meu_id {})",
+            cliente.papel(),
+            cliente.meu_id
+        );
+        // O id 0 é o host; o cliente tem de aparecer no snapshot com o id dele.
+        assert!(
+            cliente.trilhas.contains_key(&u16::from(cliente.meu_id)),
+            "o snapshot não trouxe o carro do cliente {}: ids {:?}",
+            cliente.meu_id,
+            cliente.trilhas.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn os_codigos_de_fase_e_desfecho_sao_os_do_protocolo() {
         assert_eq!(codigo_fase(Fase::Titulo), 0);
         assert_eq!(codigo_fase(Fase::Correndo), 1);

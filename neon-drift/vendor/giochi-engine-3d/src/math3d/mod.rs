@@ -16,6 +16,7 @@
 mod camera;
 mod color;
 mod controller;
+mod frustum;
 mod mat4;
 mod quat;
 mod transform;
@@ -24,6 +25,7 @@ mod vec3;
 pub use camera::Camera3D;
 pub use color::Color3D;
 pub use controller::{AxisInput, CameraController, ControllerConfig};
+pub use frustum::{BoundingSphere, Frustum, Plane};
 pub use mat4::Mat4;
 pub use quat::Quat;
 pub use transform::Transform3D;

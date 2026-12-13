@@ -33,6 +33,7 @@
 
 use glow::HasContext;
 
+use super::bloom::{Bloom, BloomPass};
 use crate::error::{Error3D, Result3D};
 use crate::shader::Program;
 
@@ -96,6 +97,8 @@ pub struct Upscaler {
     /// a program that never has instance attributes.
     position_location: u32,
     uv_location: u32,
+    /// The bloom passes, when the caller asked for them. `None` keeps the plain blit.
+    bloom: Option<BloomPass>,
 }
 
 impl std::fmt::Debug for Upscaler {
@@ -104,6 +107,7 @@ impl std::fmt::Debug for Upscaler {
             .field("scale", &self.scale)
             .field("render_size", &(self.width, self.height))
             .field("target_size", &(self.target_width, self.target_height))
+            .field("bloom", &self.bloom.as_ref().map(BloomPass::settings))
             .finish_non_exhaustive()
     }
 }
@@ -112,12 +116,27 @@ impl Upscaler {
     /// Creates the low-resolution target for a `target_width`x`target_height` window.
     ///
     /// `scale` is clamped to [`MIN_SCALE`]..=[`MAX_SCALE`]; the renderer only constructs
-    /// one when the requested scale is below `1.0`.
+    /// one when the requested scale is below `1.0` or bloom is enabled.
     pub fn new(
         gl: &glow::Context,
         target_width: u32,
         target_height: u32,
         scale: f32,
+    ) -> Result3D<Self> {
+        Self::new_with_bloom(gl, target_width, target_height, scale, None)
+    }
+
+    /// As [`Upscaler::new`], with an optional bloom pass.
+    ///
+    /// `scale` of `1.0` is legal here: it means "full resolution, but still render to a
+    /// texture" so the bloom composite has something to read. [`Upscaler::new`] keeps
+    /// its historical "1.0 means no target" behaviour for callers that do not want bloom.
+    pub fn new_with_bloom(
+        gl: &glow::Context,
+        target_width: u32,
+        target_height: u32,
+        scale: f32,
+        bloom: Option<Bloom>,
     ) -> Result3D<Self> {
         let scale = sanitise_scale(scale);
         let (width, height) = scaled_size(target_width, target_height, scale);
@@ -169,12 +188,22 @@ impl Upscaler {
                 scale,
                 position_location,
                 uv_location,
+                bloom: None,
             };
             if let Err(error) = upscaler.allocate(gl) {
                 gl.delete_framebuffer(upscaler.framebuffer);
                 gl.delete_buffer(upscaler.vbo);
                 upscaler.program.destroy(gl);
                 return Err(error);
+            }
+            if let Some(bloom) = bloom {
+                match BloomPass::new(gl, upscaler.width, upscaler.height, bloom.sanitised()) {
+                    Ok(pass) => upscaler.bloom = Some(pass),
+                    Err(error) => {
+                        upscaler.destroy(gl);
+                        return Err(error);
+                    }
+                }
             }
             Ok(upscaler)
         }
@@ -331,44 +360,52 @@ impl Upscaler {
     ///
     /// The context must be current, and the low-resolution frame must be complete.
     pub unsafe fn blit(&self, gl: &glow::Context) {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        gl.viewport(0, 0, self.target_width as i32, self.target_height as i32);
-
-        // The upscale pass must not be depth-tested against the depth buffer it just
-        // rendered, and must not be culled: the quad's winding depends on the driver's
-        // `FrontFace` setting, which the renderer owns.
+        // The pass must not be depth-tested against the depth buffer it just rendered,
+        // and must not be culled: the quad's winding depends on the driver's `FrontFace`
+        // setting, which the renderer owns.
         gl.disable(glow::DEPTH_TEST);
         gl.disable(glow::CULL_FACE);
         gl.disable(glow::BLEND);
         gl.disable(glow::SCISSOR_TEST);
         gl.depth_mask(false);
 
-        self.program.bind(gl);
-        if let Some(colour) = self.colour {
-            self.program.set_texture(gl, "u_source", colour, 0);
+        if let (Some(bloom), Some(colour)) = (self.bloom.as_ref(), self.colour) {
+            bloom.blit(gl, colour, self.target_width, self.target_height);
+        } else {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, self.target_width as i32, self.target_height as i32);
+
+            self.program.bind(gl);
+            if let Some(colour) = self.colour {
+                self.program.set_texture(gl, "u_source", colour, 0);
+            }
+
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.enable_vertex_attrib_array(self.position_location);
+            gl.vertex_attrib_pointer_f32(
+                self.position_location,
+                2,
+                glow::FLOAT,
+                false,
+                QUAD_STRIDE,
+                0,
+            );
+            gl.enable_vertex_attrib_array(self.uv_location);
+            gl.vertex_attrib_pointer_f32(
+                self.uv_location,
+                2,
+                glow::FLOAT,
+                false,
+                QUAD_STRIDE,
+                2 * core::mem::size_of::<f32>() as i32,
+            );
+
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+
+            gl.disable_vertex_attrib_array(self.position_location);
+            gl.disable_vertex_attrib_array(self.uv_location);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
         }
-
-        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-        gl.enable_vertex_attrib_array(self.position_location);
-        gl.vertex_attrib_pointer_f32(
-            self.position_location,
-            2,
-            glow::FLOAT,
-            false,
-            QUAD_STRIDE,
-            0,
-        );
-        gl.enable_vertex_attrib_array(self.uv_location);
-        gl.vertex_attrib_pointer_f32(
-            self.uv_location,
-            2,
-            glow::FLOAT,
-            false,
-            QUAD_STRIDE,
-            2 * core::mem::size_of::<f32>() as i32,
-        );
-
-        gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
 
         // Restore depth writes. `glDepthMask(false)` is *not* part of the renderer's
         // state block, and leaving it off is not cosmetic: `glClear(GL_DEPTH_BUFFER_BIT)`
@@ -377,10 +414,14 @@ impl Upscaler {
         // the picture looks right (the buffer is still clear), which is why this only
         // shows as a scene that disappears or self-occludes from the second frame on.
         gl.depth_mask(true);
-        gl.disable_vertex_attrib_array(self.position_location);
-        gl.disable_vertex_attrib_array(self.uv_location);
-        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_vertex_array(None);
         gl.bind_texture(glow::TEXTURE_2D, None);
+        gl.active_texture(glow::TEXTURE0);
+    }
+
+    /// The bloom settings in force, or `None` when bloom is disabled.
+    pub fn bloom(&self) -> Option<Bloom> {
+        self.bloom.as_ref().map(BloomPass::settings)
     }
 
     /// Deletes every GL object this owns.
@@ -389,6 +430,9 @@ impl Upscaler {
     ///
     /// The context must be current and the upscaler must not be used again.
     pub unsafe fn destroy(self, gl: &glow::Context) {
+        if let Some(bloom) = self.bloom {
+            bloom.destroy(gl);
+        }
         gl.delete_framebuffer(self.framebuffer);
         if let Some(colour) = self.colour {
             gl.delete_texture(colour);

@@ -553,11 +553,22 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
             entrada.abertos(),
             if entrada.abertos() == 0 {
                 " (teclado do PC)"
+            } else if entrada.contrato() {
+                " (contrato: Giochi Gamepad)"
             } else if entrada.ativa() {
-                ""
+                " (nós físicos)"
             } else {
                 " (abertos, ainda sem evento)"
             }
+        );
+        // Qual mapa está em vigor. Sem esta linha, "a tecla A sai do jogo" não
+        // distingue mapa errado de mapa ausente — foi o que atrasou o
+        // diagnóstico do `a`/`b` trocados no R35S.
+        println!(
+            "cobrinha: mapa de botões: {}",
+            entrada
+                .mapa_de()
+                .map_or_else(|| "canónico embutido".to_owned(), |c| c.display().to_string())
         );
     }
 
@@ -733,7 +744,7 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
     let contadores = render.frame_counters();
     if opcoes.json {
         println!(
-            "{{\"quadros\":{quadros},\"passos\":{total_passos},\"segundos\":{decorrido:.3},\"fps\":{fps_medio:.1},\"fps_teto\":{},\"pontos\":{},\"atrasados\":{},\"gles\":{},\"instancing\":{},\"draws\":{},\"vertices\":{},\"particulas\":{},\"hud\":{},\"escala\":{:.2}}}",
+            "{{\"quadros\":{quadros},\"passos\":{total_passos},\"segundos\":{decorrido:.3},\"fps\":{fps_medio:.1},\"fps_teto\":{},\"pontos\":{},\"atrasados\":{},\"gles\":{},\"instancing\":{},\"draws\":{},\"vertices\":{},\"particulas\":{},\"hud\":{},\"escala\":{:.2},\"entrada\":{},\"fonte\":\"{}\",\"mapa\":\"{}\"}}",
             opcoes.fps,
             jogo.pontos.max(recorde),
             relogio.atrasados(),
@@ -743,7 +754,12 @@ fn principal() -> Result<i32, Box<dyn std::error::Error>> {
             contadores.vertices_uploaded,
             cena.particulas_ativas(),
             hud.is_some(),
-            opcoes.escala
+            opcoes.escala,
+            entrada.abertos(),
+            if entrada.contrato() { "Giochi Gamepad" } else { "fisico" },
+            entrada
+                .mapa_de()
+                .map_or_else(|| "canonico".to_owned(), |c| c.display().to_string())
         );
     } else {
         println!(

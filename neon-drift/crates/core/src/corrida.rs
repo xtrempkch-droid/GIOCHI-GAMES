@@ -11,6 +11,7 @@
 //! Aqui é um tipo só, sem SDL e sem renderização, com teste para cada regra.
 
 use crate::carro::{Carro, Entrada, Evento as EventoCarro, VEL_MAX};
+use crate::i18n::{texto, Chave, Idioma};
 use crate::pista::Ponto;
 use crate::drift::Drift;
 use crate::ia::Adversario;
@@ -46,13 +47,14 @@ pub enum Desfecho {
 }
 
 impl Desfecho {
-    /// Texto do resultado.
-    pub fn titulo(self) -> &'static str {
-        match self {
-            Self::Vitoria => "VITORIA",
-            Self::ChegouDepois => "DERROTA",
-            Self::TempoEsgotado => "TEMPO ESGOTADO",
-        }
+    /// Texto do resultado, no idioma da interface.
+    pub fn titulo(self, idioma: Idioma) -> &'static str {
+        let chave = match self {
+            Self::Vitoria => Chave::DesfechoVitoria,
+            Self::ChegouDepois => Chave::DesfechoDerrota,
+            Self::TempoEsgotado => Chave::DesfechoTempo,
+        };
+        texto(idioma, chave)
     }
 }
 

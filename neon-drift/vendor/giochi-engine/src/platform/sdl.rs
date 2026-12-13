@@ -224,6 +224,33 @@ impl Platform {
 
         log::info!("video driver: {}", video.current_video_driver());
 
+        // A portrait panel the user reads landscape (the x55) reports its angle in sysfs.
+        // Whether the picture comes out turned depends on **who** rotates: since the
+        // GIOCHI-SYSTEM image of 05/12/2026 (commit `b4f2244`) the libSDL2 reads the DRM
+        // `panel orientation` property and presents the frame already rotated, handing the
+        // app a landscape mode — the engine drawing upright is then correct. The old
+        // unconditional warning told the reader to hunt a defect that no longer exists
+        // (GIOCHI-GAMES issue #7). LOCAL ADDITION of this vendor: delete on the next sync,
+        // once GIOCHI-ENGINE-3D carries the same rule.
+        let rotation = crate::platform::rotation::panel_rotation();
+        if !rotation.is_identity() && video.current_video_driver().eq_ignore_ascii_case("KMSDRM") {
+            // The delivered mode is the fact: portrait means nobody rotated.
+            let modo = video.desktop_display_mode(0).ok().map(|m| (m.w, m.h));
+            if modo.is_some_and(|(w, h)| w > h) {
+                log::info!(
+                    "the panel reports rotation {rotation}; the toolkit rotated the present and \
+                     delivers a landscape mode, so the engine draws upright"
+                );
+            } else {
+                log::warn!(
+                    "the panel reports rotation {rotation} (fbcon={:?}) and the mode is still \
+                     portrait: nobody rotated the present, so the picture will be turned. \
+                     See docs/KMSDRM.md §9.",
+                    crate::platform::rotation::fbcon_rotate_value()
+                );
+            }
+        }
+
         Ok(Platform {
             context: Rc::new(SdlContext {
                 audio,

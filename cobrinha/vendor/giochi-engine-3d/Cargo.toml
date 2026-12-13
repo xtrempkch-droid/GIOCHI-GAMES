@@ -17,7 +17,7 @@ repository.workspace = true
 # so the build ran CMake and the cross-compile path died. The two SDL2 features are
 # forwarded below instead, and `default = ["sdl2-bundled"]` keeps the old behaviour for
 # callers who ask for nothing.
-giochi-engine = { path = "../giochi-engine", version = "0.5.0", default-features = false }
+giochi-engine = { path = "../giochi-engine", version = "0.5.4", default-features = false }
 rapier3d = { workspace = true, optional = true }
 # Phase 21 pendency: a HUD over the 3D scene. `egui` is the same version the 2D engine
 # uses, so a game that links both does not end up with two egui majors.
@@ -25,9 +25,17 @@ egui = { workspace = true, optional = true }
 glow = { workspace = true }
 bytemuck = { workspace = true }
 tobj = { workspace = true }
+# Production Pack: glTF/GLB. Deliberately without the crate's `import` feature (see the
+# workspace manifest and ADR-073): geometry only, no `image` dependency.
+gltf = { workspace = true }
+base64 = { workspace = true }
 glam = { workspace = true }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
+# Phase 26.5/27. The scene format is data, not rendering: it is compiled in
+# unconditionally so that the editor, the racer and a C consumer all read the same
+# definition. `serde` + `serde_json` add no native code and no unsafe.
+serde = { workspace = true }
+serde_json = { workspace = true }
 log = { workspace = true }
 # Window, input and audio only. The 3D path never touches `sdl2::render`, which
 # belongs to the 2D renderer (ADR-037).
@@ -52,6 +60,10 @@ path = "examples/mini_fps.rs"
 [[example]]
 name = "ball_balance"
 path = "examples/ball_balance.rs"
+
+[[example]]
+name = "gltf_viewer"
+path = "examples/gltf_viewer.rs"
 
 [[example]]
 name = "model_viewer"
@@ -91,6 +103,22 @@ hud = ["dep:egui"]
 [[test]]
 name = "hud_render"
 required-features = ["hud"]
+
+# The Stability Pack tests that need the physics world. Without this, `cargo test
+# -p giochi-engine-3d` (no features) tries to compile a file that imports a module the
+# feature gate removes. The workspace run happens to unify `physics-3d` from the Racer,
+# which would hide the breakage from CI and show it to a developer.
+[[test]]
+name = "physics_determinism"
+required-features = ["physics-3d"]
+
+[[test]]
+name = "transform_sync"
+required-features = ["physics-3d"]
+
+[[test]]
+name = "mesh_collider"
+required-features = ["physics-3d"]
 
 [[example]]
 name = "physics_3d_demo"

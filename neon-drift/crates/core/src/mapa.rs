@@ -508,6 +508,65 @@ pub fn por_id(id: &str) -> Option<&'static Mapa> {
 mod testes {
     use super::*;
 
+    /// As fichas de `docs/TRACK_SPECS.md`, na ordem de [`TODOS`].
+    ///
+    /// `(comprimento em décimos de metro, desnível em metros, voltas, tempo
+    /// limite em segundos, rampas, túneis, obstáculos)`.
+    /// Uma ficha: `(id, comprimento em metros, desnível, voltas, tempo, rampas,
+    /// túneis, obstáculos)`. O apelido existe para o tipo não virar um aviso de
+    /// `type_complexity` — a tupla é de teste, mas a leitura é a mesma.
+    type Ficha = (&'static str, f64, f32, u32, f32, usize, usize, usize);
+
+    const FICHAS: [Ficha; 5] = [
+        ("avenida", 962.0, 0.0, 2, 150.0, 0, 3, 6),
+        ("boavista", 1309.3, 74.0, 2, 185.0, 0, 2, 6),
+        ("circuito", 2081.1, 0.0, 2, 260.0, 3, 0, 6),
+        ("porto", 1192.7, 0.0, 3, 210.0, 0, 0, 6),
+        ("salar", 2188.4, 0.0, 2, 230.0, 1, 0, 6),
+    ];
+
+    #[test]
+    fn as_fichas_dos_mapas_batem_com_o_documento() {
+        // O documento que ninguém mede envelhece. Este teste é o que faz
+        // `docs/TRACK_SPECS.md` ser uma **ficha** e não uma promessa: mudar o
+        // traçado, o relevo, as voltas, o tempo ou uma rampa quebra aqui, e a
+        // correção é atualizar os dois lados de propósito.
+        assert_eq!(
+            TODOS.len(),
+            FICHAS.len(),
+            "mapa novo sem ficha no documento"
+        );
+        for (mapa, (id, comprimento, desnivel, voltas, tempo, rampas, tuneis, obstaculos)) in
+            TODOS.iter().zip(FICHAS)
+        {
+            let pista = mapa.pista();
+            assert_eq!(mapa.id, id, "a ordem de TODOS mudou");
+            // Décimo de metro: a tabela publica uma casa e o teste exige a casa.
+            let medido = (f64::from(pista.comprimento()) * 10.0).round() / 10.0;
+            assert!(
+                (medido - comprimento).abs() < 0.15,
+                "{}: comprimento {medido:.1} m, documento diz {comprimento:.1} m",
+                mapa.nome
+            );
+            assert!(
+                (mapa.desnivel() - desnivel).abs() < 0.5,
+                "{}: desnível {:.1} m, documento diz {desnivel:.1} m",
+                mapa.nome,
+                mapa.desnivel()
+            );
+            assert_eq!(mapa.voltas, voltas, "{}: voltas", mapa.nome);
+            assert_eq!(mapa.tempo_limite, tempo, "{}: tempo limite", mapa.nome);
+            assert_eq!(pista.rampas().len(), rampas, "{}: rampas", mapa.nome);
+            assert_eq!(mapa.tuneis.len(), tuneis, "{}: túneis", mapa.nome);
+            assert_eq!(
+                pista.obstaculos().len(),
+                obstaculos,
+                "{}: obstáculos",
+                mapa.nome
+            );
+        }
+    }
+
     #[test]
     fn o_circuito_tem_o_dobro_do_tamanho_da_avenida() {
         // O pedido foi literal: "mapa com rampas de salto e com o dobro do

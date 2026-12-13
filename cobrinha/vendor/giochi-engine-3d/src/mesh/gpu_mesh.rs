@@ -17,6 +17,7 @@ use glow::HasContext;
 use super::Vertex;
 use crate::context::InstancingBackend;
 use crate::error::{Error3D, Result3D};
+use crate::math3d::BoundingSphere;
 use crate::shader::{Program, ATTRIB_INSTANCE_MODEL, ATTRIB_NORMAL, ATTRIB_POSITION, ATTRIB_UV};
 
 /// Bytes per instance matrix: four `vec4` columns, which is one `Mat4`.
@@ -45,6 +46,12 @@ pub struct Mesh {
     ebo: glow::Buffer,
     index_count: i32,
     vertex_count: i32,
+    /// Conservative world-space bounds of the vertices as uploaded.
+    ///
+    /// Computed once here instead of per draw: the frustum test only needs the model
+    /// matrix, and rebuilding the bounds from the vertex buffer every frame would cost
+    /// more than the draw it removes.
+    bounds: BoundingSphere,
 }
 
 impl Mesh {
@@ -107,12 +114,17 @@ impl Mesh {
                 glow::STATIC_DRAW,
             );
 
+            let bounds =
+                BoundingSphere::from_positions(vertices.iter().map(|vertex| vertex.position))
+                    .unwrap_or_else(|| BoundingSphere::new(crate::math3d::Vec3::ZERO, 0.0));
+
             let mut mesh = Self {
                 vao: None,
                 vbo,
                 ebo,
                 index_count: indices.len() as i32,
                 vertex_count: vertices.len() as i32,
+                bounds,
             };
 
             // Optional: GLES 3.0 core, or the OES extension. A driver may have neither.
@@ -269,6 +281,15 @@ impl Mesh {
     /// Number of indices, i.e. three per triangle.
     pub fn index_count(&self) -> u32 {
         self.index_count as u32
+    }
+
+    /// Conservative bounds of the uploaded vertices.
+    ///
+    /// Used by the renderer's frustum culling; a caller can use it for a scene's own
+    /// broad phase. It is in the mesh's local space and must be transformed by the same
+    /// model matrix as the draw.
+    pub fn bounds(&self) -> BoundingSphere {
+        self.bounds
     }
 
     /// Number of unique vertices.

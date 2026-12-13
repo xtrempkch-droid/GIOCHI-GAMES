@@ -12,14 +12,22 @@ as partículas, as texturas e o hot reload vêm da engine 0.5.
 
 A cópia da engine usada pelo jogo fica em [`vendor/`](./vendor/), isolada do
 repositório compartilhado `GIOCHI-ENGINE-3D`. O snapshot agora corresponde à
-**0.5.0**, commit `f12c09b`, e inclui as fases 19–24 (hot reload, devtools, UI,
-partículas, animação e física). Atualizações da equipe da engine não alteram
-esta cópia automaticamente.
+**0.5.4** (tag `v0.5.4`, commit `9eddac0`) — a última release estável, sincronizada
+em 03/12/2026. Inclui tudo o que a 0.5.0 trazia (fases 19–24) mais o Production
+Pack da 0.5.3: glTF, materiais PBR-lite, câmeras de jogo, `save`, `i18n`, buses de
+áudio e — o que este jogo passou a ter de graça — **frustum culling**. Atualizações
+da equipe da engine não alteram esta cópia automaticamente.
+
+A sincronização exigiu **uma** mudança no jogo: o `egui` do `crates/ui-sdl` subiu
+de 0.32.3 para **0.33.3**, a versão que a engine vendoriza. Com duas versões no
+grafo, o `HUD` não compilava (`expected ecolor::Color32, found Color32` — tipos de
+mesmo nome e crates diferentes).
 
 **Esta cópia tem uma alteração local, declarada para não se perder numa
 resincronização:** `render3d/upscale.rs` e `render3d/renderer.rs` foram
 estendidos para permitir **supersampling** (`MAX_SCALE` 1,0 → 2,0, com
-`UNITY_SCALE` como identidade). O motivo e as medidas estão em
+`UNITY_SCALE` como identidade) — e a 0.5.4 **continua** a recusar escala acima de
+1,0, então a alteração foi reaplicada de novo (declarada nos três lugares). O motivo e as medidas estão em
 [Resolução](#resolução-800600-de-alvo-num-painel-de-640480). A 0.5.0 já traz o
 outro lado do passe de upscale — a reposição do `glDepthMask` — que a 0.2.2 não
 tinha e que era o **bug gráfico** descrito abaixo.
@@ -50,6 +58,33 @@ cargo test -p giochi-cobrinha --test upscale_segundo_quadro
 O teste desenha dois quadros a 1,25 (o padrão do jogo, não um valor de teste) e
 exige que o cubo mais distante do segundo quadro apareça. Contra a 0.2.2 ele
 falha com "o segundo quadro escalado está vazio"; contra a 0.5.0 passa.
+
+## A rotação passou a ser do toolkit (imagem de 06/12/2026)
+
+O `GIOCHI-SYSTEM` fechou a rotação do X55 **no toolkit**: o `libSDL2` da imagem
+`1263fc6` (patch `b4f2244`) lê a propriedade DRM `panel orientation` e apresenta
+o quadro girado, entregando ao app uma janela **1280×720** num painel 720×1280.
+
+O jogo decidia a rotação **antes** de olhar a janela (`GIOCHI_ROTATE` →
+arquivo → `fbcon/rotate`), então girava de novo: 180° fora. A guarda
+[`video::aplicar_guarda`](crates/ui-sdl/src/video.rs) resolve pelo único sinal
+que vale em qualquer imagem — o formato da **janela**:
+
+```text
+antes   cobrinha: painel 1280x720, ... rotação Ccw90 (sistema (fbcon/rotate)), projeto 720x1280
+depois  cobrinha: painel 1280x720, projeto 1280x720, rotação Nenhuma (janela paisagem (o toolkit girou))
+```
+
+Numa imagem sem o patch a janela é o painel (retrato) e a guarda não age: o
+mesmo binário gira como antes. Cinco testes cobrem os casos
+(`janela_paisagem_zera_o_giro_declarado`, `janela_retrato_mantem_o_giro_declarado`,
+`a_guarda_nao_inventa_giro`, `o_resolver_recusa_girar_janela_paisagem`,
+`a_origem_da_decisao_so_muda_quando_a_guarda_agiu`), e os dois primeiros foram
+provados a falhar com a guarda desligada.
+
+O mesmo arquivo vendorizado (`vendor/giochi-engine/src/platform/sdl.rs`) deixou
+de imprimir o aviso `the picture will be turned` quando é o toolkit que gira —
+**adição local deste vendor**, declarada como as outras.
 
 ## O que a engine 0.5 trouxe para o jogo
 
@@ -238,13 +273,97 @@ sem isso o HUD piscaria ausente no arranque.
 | Entrada | Ação |
 | --- | --- |
 | direcional (544–547) | muda a direção |
-| A (304) / START (315) | começa ou recomeça |
-| B (305) / SELECT (314) | sai |
+| **A** (305, `BTN_EAST`) / START (315) | começa ou recomeça |
+| **B** (304, `BTN_SOUTH`) / SELECT (314) | sai |
 | setas, Espaço, Esc, Q | atalho **de bancada** (x86_64), não suporte a PC |
 | F1 | abre/fecha o diagnóstico do HUD — também de bancada |
 
+Os códigos vêm do `/etc/giochi/buttons.map`, não desta tabela: ela mostra o
+canónico, que é o mesmo nos três aparelhos hoje. Um mapa diferente é respeitado
+sem recompilar — ver "A e B estavam trocados", abaixo.
+
 O jogo é jogado no controle: as linhas de teclado existem para desenvolver sem
 o aparelho na mão, e uma ação que só exista em tecla é defeito (R4).
+
+### A e B estavam trocados no aparelho, e por isso o jogo saía
+
+Sintoma que chegou do R35S: **apertar A saía da partida, apertar B começava**.
+Não era o controle — era o mapa do jogo.
+
+O `/etc/giochi/buttons.map` do GIOCHI-SYSTEM declara, **nos três aparelhos**:
+
+```text
+a = BTN_EAST    # 305
+b = BTN_SOUTH   # 304
+```
+
+O jogo assumia a convenção do SDL (`BTN_SOUTH` = A) e mapeava:
+
+```rust
+SOUTH | START => Acao::Confirmar,   // 304 — é o B no aparelho
+EAST | SELECT => Acao::Sair,        // 305 — é o A no aparelho
+```
+
+Os dois botões ficaram trocados no hardware. No X55 o mapa é idêntico; o
+`giochi-defender` nunca sofreu disso porque lê o mapa **por nome**
+(`nivel("a")`, `nivel("b")`) em vez de fixar códigos.
+
+**Correção:** o jogo lê o `buttons.map` e resolve `a`/`b`/`up`/`down`/… para
+códigos. Um aparelho que declare outro layout continua jogável, e um aparelho
+novo entra editando o mapa lá — sem tocar no jogo. Sem ficheiro legível fica o
+canónico (`a = 305`, `b = 304`).
+
+O arranque passou a dizer qual mapa está em vigor, porque sem isso "A sai do
+jogo" não distingue mapa errado de mapa ausente:
+
+```text
+cobrinha: mapa de botões: /etc/giochi/buttons.map
+```
+
+### Uma fonte de entrada: o `Giochi Gamepad`
+
+O sistema passou a publicar um controle virtual **`Giochi Gamepad`** (um nó, 17
+botões de código fixo, 4 eixos em -32767..32767). Os nós físicos **continuam
+existentes** — o virtual é um espelho deles, com os mesmos códigos.
+
+Ler todos os `event*` entregava cada apertão **duas vezes**:
+
+| Aparelho | nós físicos | o jogo abria |
+| --- | --- | --- |
+| X55 (RK3566) | `gpio-keys-control`, `adc-joystick`, `gpio-keys-vol`, `rk805 pwrkey`, jack | **6 dispositivos** |
+| R35S (RK3326) | `r36s_Gamepad`, `gpio-keys-vol`, jack | **4 dispositivos** |
+
+Agora abre **um só**: o do contrato. Se o daemon não estiver a correr (imagem
+anterior, PC, CI), volta aos nós físicos — sem espelho não há duplicata. Os três
+caminhos foram medidos no R35S:
+
+```text
+com o daemon       1 dispositivo (contrato: Giochi Gamepad)
+daemon parado      3 dispositivos (nós físicos)
+daemon de volta    1 dispositivo (contrato: Giochi Gamepad)
+```
+
+**A duplicata sozinha não era o defeito visível**: `Dir` repetido e `Confirmar`
+repetido são idempotentes. O que quebrava o jogo era o mapa trocado, acima. As
+duas correções ficam porque a duplicata é real e o contrato (issue #2) pede uma
+fonte só.
+
+O `--json` expõe `entrada` (quantos nós), `fonte` (`"Giochi Gamepad"` ou
+`"fisico"`) e `mapa` (caminho lido ou `"canonico"`).
+
+### Prova no hardware, sem dedo
+
+Premir um botão físico remotamente não é possível, então a cadeia
+`evento → Acao → jogo` foi medida com um injetor uinput que cria um nó chamado
+`Giochi Gamepad` e aperta um código:
+
+```text
+injeta A (305) aos 5 s → fim — 700 quadros   (não saiu: A confirma)
+injeta B (304) aos 5 s → fim — 193 quadros   (saiu: B sai)
+```
+
+Antes da correção, o mesmo injetor com `305` saía do jogo — era esse o defeito
+que se sentia como "os botões estão trocados".
 
 > **Pendência R4 (registrada, não corrigida):** o overlay de diagnóstico
 > (`F1`, `crates/ui-sdl/src/main.rs:647`) **não tem botão equivalente**, então

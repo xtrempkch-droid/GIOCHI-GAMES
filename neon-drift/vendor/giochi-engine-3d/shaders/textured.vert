@@ -11,10 +11,13 @@ attribute vec2 a_uv;
 
 varying vec2 v_uv;
 varying vec3 v_normal;
+// Fog distance is measured in world space; see flat.vert.
+varying vec3 v_world_position;
 
 void main() {
     vec4 world = u_model * vec4(a_position, 1.0);
     v_uv = a_uv;
+    v_world_position = world.xyz;
     v_normal = mat3(u_model) * a_normal;
     gl_Position = u_view_proj * world;
 }

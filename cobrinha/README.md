@@ -84,7 +84,12 @@ provados a falhar com a guarda desligada.
 
 O mesmo arquivo vendorizado (`vendor/giochi-engine/src/platform/sdl.rs`) deixou
 de imprimir o aviso `the picture will be turned` quando é o toolkit que gira —
-**adição local deste vendor**, declarada como as outras.
+**adição local deste vendor**, declarada como as outras. Neste jogo o aviso
+nunca chegou a aparecer: sem `logger` instalado e com `lto = true`, todas as
+chamadas de `log` são dobradas fora do binário (`grep -a 'video driver'
+bin/giochi-cobrinha` = 0 ocorrências; no `giochi-tower`, que instala
+`env_logger`, = 2). Quem imprime é o `tower` e o `defender`, e é neles que a
+mudança se mede — `WARN` → `INFO` no X55.
 
 ## O que a engine 0.5 trouxe para o jogo
 

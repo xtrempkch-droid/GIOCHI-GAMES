@@ -1919,7 +1919,7 @@ estão em [`docs/PERF_LOG.md`](docs/PERF_LOG.md#orçamento-de-malhas-a4).
 
 | Correção | Sintoma sem ela |
 | --- | --- |
-| `platform/sdl.rs`: o aviso de rotação passou a olhar o **modo entregue** pelo toolkit | num painel retrato ele avisava `the picture will be turned` mesmo quando o SDL2 da imagem já apresentava girado — mandava procurar um defeito que não existe (issue #7). Adição local, para sair na próxima sincronização quando o upstream a receber |
+| `platform/sdl.rs`: o aviso de rotação passou a olhar o **modo entregue** pelo toolkit | num painel retrato ele avisava `the picture will be turned` mesmo quando o SDL2 da imagem já apresentava girado — mandava procurar um defeito que não existe (issue #7). Adição local, para sair na próxima sincronização quando o upstream a receber. **Neste jogo o aviso nunca apareceu**: sem `logger` instalado e com `lto = true`, o `log` é dobrado fora do binário (`grep -a 'video driver' bin/giochi-neon-drift` = 0). Quem imprimia eram o `giochi-tower` e o `giochi-defender` |
 
 **Já propagado.** O defeito era do crate, não deste vendor: a correção subiu
 para o engine partilhado (`GIOCHI-ENGINE-3D/giochi-net`, entrada em
